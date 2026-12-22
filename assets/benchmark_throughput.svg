@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="590" viewBox="0 0 1000 590">
+
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#060A14"/>
+      <stop offset="55%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#0A0D1A"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#00B8D9"/>
+      <stop offset="100%" stop-color="#00F5FF"/>
+    </linearGradient>
+    <linearGradient id="magGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#FF2A85"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#00FF9C"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FFB800"/>
+    </linearGradient>
+    <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="redGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#BE123C"/>
+      <stop offset="100%" stop-color="#FF3B5C"/>
+    </linearGradient>
+    <linearGradient id="titleLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#00F5FF"/>
+      <stop offset="50%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#FF2A85"/>
+    </linearGradient>
+    <filter id="glowCyan" x="-10%" y="-30%" width="120%" height="160%">
+      <feGaussianBlur stdDeviation="2.2" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+<rect width="1000" height="590" rx="14" fill="url(#bgGrad)" stroke="#1E3A5F" stroke-width="1.5"/>
+<text x="28" y="34" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="17" font-weight="700" fill="#00F5FF">◢ INFERRAX // DECODE THROUGHPUT BENCHMARK (tok/s)</text>
+<text x="28" y="54" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#94A3B8">Apple M5 Max (40-core GPU, 64 GiB) • macOS 27.3 • Metal 4.1 • 128-token coding workloads • greedy</text>
+<rect x="28" y="66" width="944" height="2" fill="url(#titleLine)" opacity="0.85"/>
+<line x1="280.0" y1="90" x2="280.0" y2="544" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="280.0" y="564" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">0</text>
+<line x1="365.0" y1="90" x2="365.0" y2="544" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="365.0" y="564" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">50</text>
+<line x1="450.0" y1="90" x2="450.0" y2="544" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="450.0" y="564" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">100</text>
+<line x1="535.0" y1="90" x2="535.0" y2="544" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="535.0" y="564" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">150</text>
+<line x1="620.0" y1="90" x2="620.0" y2="544" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="620.0" y="564" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">200</text>
+<line x1="705.0" y1="90" x2="705.0" y2="544" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="705.0" y="564" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">250</text>
+<line x1="790.0" y1="90" x2="790.0" y2="544" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="790.0" y="564" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">300</text>
+<text x="535.0" y="581" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">Decode throughput — tokens / second (higher is better)</text>
+<text x="28" y="96" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="14" font-weight="700" fill="#E2E8F0">MODEL 1 — Qwen4-35B-A3B (4-bit MoE, 35B total / 3B active)</text>
+<text x="28" y="112" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">41-tok Python prompt → 128 output tokens • warm steady state</text>
+<text x="266" y="144" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">Apple MLX 0.32.5 (full model)</text>
+<text x="266" y="159" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">19.7 GiB RAM</text>
+<rect x="280" y="132" width="510" height="24" rx="5" fill="#0F172A"/>
+<rect x="280" y="132" width="138.6" height="24" rx="5" fill="url(#slateGrad)"/>
+<text x="804.0" y="149" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#94A3B8"> 81.5 tok/s</text>
+<text x="936" y="148" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">baseline</text>
+<text x="266" y="190" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">inferrax ordinary greedy</text>
+<text x="266" y="205" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">12.5 GiB RAM</text>
+<rect x="280" y="178" width="510" height="24" rx="5" fill="#0F172A"/>
+<rect x="280" y="178" width="310.8" height="24" rx="5" fill="url(#cyanGrad)"/>
+<text x="804.0" y="195" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#00F5FF">182.8 tok/s</text>
+<rect x="904" y="179" width="64" height="22" rx="4" fill="#131D33" stroke="#00F5FF" stroke-width="1"/>
+<text x="936" y="194" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#00F5FF">2.24x</text>
+<text x="266" y="236" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">inferrax + DFlash2 MXFP4</text>
+<text x="266" y="251" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">12.5 GiB RAM • exact parity</text>
+<rect x="280" y="224" width="510" height="24" rx="5" fill="#0F172A"/>
+<rect x="280" y="224" width="467.3" height="24" rx="5" fill="url(#magGrad)"/>
+<text x="804.0" y="241" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#FF2A85">274.9 tok/s</text>
+<rect x="904" y="225" width="64" height="22" rx="4" fill="#131D33" stroke="#FF2A85" stroke-width="1"/>
+<text x="936" y="240" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#FF2A85">3.37x</text>
+<line x1="28" y1="272" x2="972" y2="272" stroke="#1E293B" stroke-width="1"/>
+<text x="28" y="298" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="14" font-weight="700" fill="#E2E8F0">MODEL 2 — Mistral 5 95B-A7B (MoE + MTP, 46.55 GiB on disk)</text>
+<text x="28" y="314" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">Python Dijkstra prompt → 128 output tokens • bounded SLRU residency vs full-load MLX</text>
+<text x="266" y="346" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">Apple MLX (omlx, full load)</text>
+<text x="266" y="361" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">42.6 GiB RAM • +5.2G swap</text>
+<rect x="280" y="334" width="510" height="24" rx="5" fill="#0F172A"/>
+<rect x="280" y="334" width="100.0" height="24" rx="5" fill="url(#slateGrad)"/>
+<text x="804.0" y="351" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#94A3B8"> 58.8 tok/s</text>
+<text x="936" y="350" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">baseline</text>
+<text x="266" y="392" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">inferrax MXFP4 + MTP (16G cap)</text>
+<text x="266" y="407" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">20.3 GiB RAM • 0 swap</text>
+<rect x="280" y="380" width="510" height="24" rx="5" fill="#0F172A"/>
+<rect x="280" y="380" width="89.8" height="24" rx="5" fill="url(#amberGrad)"/>
+<text x="804.0" y="397" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#FFB800"> 52.8 tok/s</text>
+<rect x="904" y="381" width="64" height="22" rx="4" fill="#131D33" stroke="#FFB800" stroke-width="1"/>
+<text x="936" y="396" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#FFB800">0.90x</text>
+<text x="266" y="438" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">inferrax MXFP4 + MTP (19G cap)</text>
+<text x="266" y="453" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">23.2 GiB RAM • M5 Pro • 0 swap</text>
+<rect x="280" y="426" width="510" height="24" rx="5" fill="#0F172A"/>
+<rect x="280" y="426" width="154.9" height="24" rx="5" fill="url(#greenGrad)"/>
+<text x="804.0" y="443" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#00FF9C"> 91.1 tok/s</text>
+<rect x="904" y="427" width="64" height="22" rx="4" fill="#131D33" stroke="#00FF9C" stroke-width="1"/>
+<text x="936" y="442" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#00FF9C">1.55x</text>
+<text x="266" y="484" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">inferrax MXFP4 + MTP (28G cap)</text>
+<text x="266" y="499" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">25.0 GiB RAM • 0 swap</text>
+<rect x="280" y="472" width="510" height="24" rx="5" fill="#0F172A"/>
+<rect x="280" y="472" width="272.2" height="24" rx="5" fill="url(#cyanGrad)"/>
+<text x="804.0" y="489" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#00F5FF">160.1 tok/s</text>
+<rect x="904" y="473" width="64" height="22" rx="4" fill="#131D33" stroke="#00F5FF" stroke-width="1"/>
+<text x="936" y="488" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#00F5FF">2.72x</text>
+</svg>

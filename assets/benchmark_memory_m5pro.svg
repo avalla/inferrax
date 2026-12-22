@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="515" viewBox="0 0 1000 515">
+
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#060A14"/>
+      <stop offset="55%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#0A0D1A"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#00B8D9"/>
+      <stop offset="100%" stop-color="#00F5FF"/>
+    </linearGradient>
+    <linearGradient id="magGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#FF2A85"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#00FF9C"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FFB800"/>
+    </linearGradient>
+    <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="redGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#BE123C"/>
+      <stop offset="100%" stop-color="#FF3B5C"/>
+    </linearGradient>
+    <linearGradient id="titleLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#00F5FF"/>
+      <stop offset="50%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#FF2A85"/>
+    </linearGradient>
+    <filter id="glowCyan" x="-10%" y="-30%" width="120%" height="160%">
+      <feGaussianBlur stdDeviation="2.2" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+<rect width="1000" height="515" rx="14" fill="url(#bgGrad)" stroke="#1E3A5F" stroke-width="1.5"/>
+<text x="28" y="34" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="17" font-weight="700" fill="#00FF9C">◢ HOSTING A 95B-A7B MoE IN ~23 GiB RAM (BOUNDED SLRU RESIDENCY)</text>
+<text x="28" y="54" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#94A3B8">Mistral 5 95B-A7B (46.55 GiB on disk) • Peak Mach phys_footprint vs 36 GiB M5 Pro GPU wired ceiling</text>
+<rect x="28" y="66" width="944" height="2" fill="url(#titleLine)" opacity="0.85"/>
+<rect x="28" y="82" width="12" height="12" rx="2" fill="url(#magGrad)"/>
+<text x="46" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#CBD5E1">MXFP4 Shared Weights (2.27 GiB)</text>
+<rect x="315" y="82" width="12" height="12" rx="2" fill="url(#greenGrad)"/>
+<text x="333" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#CBD5E1">Bounded SLRU Expert Slab Pool</text>
+<rect x="595" y="82" width="12" height="12" rx="2" fill="url(#amberGrad)"/>
+<text x="613" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#CBD5E1">FP16 KV + GDP + Metal Arena</text>
+<rect x="28" y="102" width="12" height="12" rx="2" fill="url(#redGrad)"/>
+<text x="46" y="112" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#CBD5E1">Full-Model MLX Load (exceeds 32–36 GiB M5 Pro GPU budget)</text>
+<line x1="260.0" y1="132" x2="260.0" y2="467" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="260.0" y="488" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">0 GiB</text>
+<line x1="358.0" y1="132" x2="358.0" y2="467" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="358.0" y="488" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">10 GiB</text>
+<line x1="456.0" y1="132" x2="456.0" y2="467" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="456.0" y="488" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">20 GiB</text>
+<line x1="554.0" y1="132" x2="554.0" y2="467" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="554.0" y="488" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">30 GiB</text>
+<line x1="652.0" y1="132" x2="652.0" y2="467" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="652.0" y="488" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">40 GiB</text>
+<line x1="750.0" y1="132" x2="750.0" y2="467" stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="750.0" y="488" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">50 GiB</text>
+<line x1="524.6" y1="146" x2="524.6" y2="469" stroke="#FF2A85" stroke-width="1.8" stroke-dasharray="6,4"/>
+<rect x="426.6" y="124" width="196" height="20" rx="4" fill="#1F0B1A" stroke="#FF2A85" stroke-width="1"/>
+<text x="524.6" y="138" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#FF2A85">36G M5 Pro GPU Cap (~27G)</text>
+<text x="246" y="174" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">Checkpoint on Disk</text>
+<text x="246" y="189" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">1,753 tensors • 512 experts/layer</text>
+<rect x="260" y="162" width="490" height="24" rx="5" fill="#0F172A"/>
+<rect x="260.0" y="162" width="456.2" height="24" rx="3" fill="url(#slateGrad)"/>
+<text x="764.0" y="179" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#94A3B8">46.55 GiB</text>
+<rect x="854" y="163" width="112" height="22" rx="4" fill="#131D33" stroke="#94A3B8" stroke-width="1"/>
+<text x="910" y="178" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#94A3B8">ON DISK</text>
+<text x="246" y="225" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">Apple MLX (omlx full load)</text>
+<text x="246" y="240" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">58.8 tok/s • +5.2 GiB swap on 64G</text>
+<rect x="260" y="213" width="490" height="24" rx="5" fill="#0F172A"/>
+<rect x="260.0" y="213" width="417.7" height="24" rx="3" fill="url(#redGrad)"/>
+<text x="764.0" y="230" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#FF3B5C">42.62 GiB</text>
+<rect x="854" y="214" width="112" height="22" rx="4" fill="#131D33" stroke="#FF3B5C" stroke-width="1"/>
+<text x="910" y="229" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#FF3B5C">EXCEEDS 36G</text>
+<text x="246" y="276" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">inferrax 28G cap (full warm)</text>
+<text x="246" y="291" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">160.1 tok/s • 0 swap • 55% cold</text>
+<rect x="260" y="264" width="490" height="24" rx="5" fill="#0F172A"/>
+<rect x="260.0" y="264" width="22.2" height="24" rx="3" fill="url(#magGrad)"/>
+<rect x="282.2" y="264" width="206.1" height="24" rx="3" fill="url(#cyanGrad)"/>
+<rect x="488.3" y="264" width="16.2" height="24" rx="3" fill="url(#amberGrad)"/>
+<text x="764.0" y="281" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#00F5FF">24.95 GiB</text>
+<rect x="854" y="265" width="112" height="22" rx="4" fill="#131D33" stroke="#00F5FF" stroke-width="1"/>
+<text x="910" y="280" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#00F5FF">FITS 36G PRO</text>
+<text x="246" y="327" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">inferrax 19G cap (M5 Pro)</text>
+<text x="246" y="342" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">91.1 tok/s • 0 swap • -46% RAM</text>
+<rect x="260" y="315" width="490" height="24" rx="5" fill="#0F172A"/>
+<rect x="260.0" y="315" width="22.2" height="24" rx="3" fill="url(#magGrad)"/>
+<rect x="282.2" y="315" width="186.2" height="24" rx="3" fill="url(#greenGrad)"/>
+<rect x="468.4" y="315" width="18.8" height="24" rx="3" fill="url(#amberGrad)"/>
+<text x="764.0" y="332" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#00FF9C">23.19 GiB</text>
+<rect x="854" y="316" width="112" height="22" rx="4" fill="#131D33" stroke="#00FF9C" stroke-width="1"/>
+<text x="910" y="331" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#00FF9C">FITS 32-36G</text>
+<text x="246" y="378" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">inferrax 16G cap (tight)</text>
+<text x="246" y="393" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">52.8 tok/s • 0 swap • -52% RAM</text>
+<rect x="260" y="366" width="490" height="24" rx="5" fill="#0F172A"/>
+<rect x="260.0" y="366" width="22.2" height="24" rx="3" fill="url(#magGrad)"/>
+<rect x="282.2" y="366" width="156.8" height="24" rx="3" fill="url(#greenGrad)"/>
+<rect x="439.0" y="366" width="20.1" height="24" rx="3" fill="url(#amberGrad)"/>
+<text x="764.0" y="383" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#00FF9C">20.32 GiB</text>
+<rect x="854" y="367" width="112" height="22" rx="4" fill="#131D33" stroke="#00FF9C" stroke-width="1"/>
+<text x="910" y="382" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#00FF9C">FITS 24-32G</text>
+<text x="246" y="429" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">inferrax 12G cap (ultra-tight)</text>
+<text x="246" y="444" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748B">25.5 tok/s • 0 swap • -62% RAM</text>
+<rect x="260" y="417" width="490" height="24" rx="5" fill="#0F172A"/>
+<rect x="260.0" y="417" width="22.2" height="24" rx="3" fill="url(#magGrad)"/>
+<rect x="282.2" y="417" width="117.6" height="24" rx="3" fill="url(#greenGrad)"/>
+<rect x="399.8" y="417" width="17.7" height="24" rx="3" fill="url(#amberGrad)"/>
+<text x="764.0" y="434" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#00FF9C">16.08 GiB</text>
+<rect x="854" y="418" width="112" height="22" rx="4" fill="#131D33" stroke="#00FF9C" stroke-width="1"/>
+<text x="910" y="433" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#00FF9C">FITS 24G MAC</text>
+<text x="500.0" y="506" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748B">Lower physical memory = hosts ~100B-class MoE models on 32–36 GiB Pro Macs with zero swap</text>
+</svg>

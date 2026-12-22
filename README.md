@@ -4,6 +4,10 @@
 
 `inferrax` runs local MLX SafeTensors checkpoints directly on Metal — **without** Python, **without** the Apple MLX runtime, and **without** `llama.cpp`. It combines Metal 4.1 NAX matrix engines, bounded selective MoE expert residency (hosting ~100B-class MoE models in **~23 GiB** of unified memory), target-verified speculative decoding (**DFlash2** & native **MTP**), eSurge continuous batching, and a built-in OpenAI + Anthropic server with a live terminal telemetry deck.
 
+<p align="center">
+  <img src="assets/cyberpunk_hud.svg" alt="inferrax live Cyberpunk Neural Telemetry Deck" width="100%"/>
+</p>
+
 ---
 
 ## Highlights
@@ -22,6 +26,10 @@
 ## Headline Benchmarks (Apple M5 Max, 64 GiB, macOS 27.3, Metal 4.1)
 
 See **[BENCHMARKS.md](BENCHMARKS.md)** for full methodology, quantization scaling tables, `llama.cpp` architectural comparison, and reproducible scripts in [`benchmarks/compare.py`](benchmarks/compare.py).
+
+<p align="center">
+  <img src="assets/benchmark_throughput.svg" alt="inferrax vs Apple MLX Decode Throughput Benchmark" width="100%"/>
+</p>
 
 ### Model 1 — Qwen4-35B-A3B (4-bit MoE, 35B total / 3B active, 128 output tokens)
 
@@ -43,6 +51,10 @@ See **[BENCHMARKS.md](BENCHMARKS.md)** for full methodology, quantization scalin
 ---
 
 ## Hosting a ~100B MoE Model in ~23 GiB (M5 Pro / 32–36 GiB Macs)
+
+<p align="center">
+  <img src="assets/benchmark_memory_m5pro.svg" alt="Hosting a 95B-A7B MoE in ~23 GiB RAM via Bounded SLRU Residency" width="100%"/>
+</p>
 
 A 95B-A7B checkpoint occupies **46.55 GiB** on disk. Loading the whole model into unified memory (as MLX or `llama.cpp` does) requires **~43+ GiB**, exceeding the GPU budget of 24–36 GiB Macs and triggering heavy macOS swap even on 64 GiB machines.
 

@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="505" viewBox="0 0 1040 505">
+
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#060A14"/>
+      <stop offset="55%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#0A0D1A"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#00B8D9"/>
+      <stop offset="100%" stop-color="#00F5FF"/>
+    </linearGradient>
+    <linearGradient id="magGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#FF2A85"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#00FF9C"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FFB800"/>
+    </linearGradient>
+    <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="redGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#BE123C"/>
+      <stop offset="100%" stop-color="#FF3B5C"/>
+    </linearGradient>
+    <linearGradient id="titleLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#00F5FF"/>
+      <stop offset="50%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#FF2A85"/>
+    </linearGradient>
+    <filter id="glowCyan" x="-10%" y="-30%" width="120%" height="160%">
+      <feGaussianBlur stdDeviation="2.2" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+<rect width="1040" height="505" rx="12" fill="#050811" stroke="#1E3A5F" stroke-width="1.5"/>
+<rect width="1040" height="30" rx="12" fill="#0D1426"/>
+<rect y="18" width="1040" height="12" fill="#0D1426"/>
+<circle cx="20" cy="15" r="5.5" fill="#FF3B5C"/>
+<circle cx="38" cy="15" r="5.5" fill="#FFB800"/>
+<circle cx="56" cy="15" r="5.5" fill="#00FF9C"/>
+<text x="520.0" y="19" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#94A3B8">inferrax serve Mistral-Large-5-95B-A7B --quant mxfp4 --expert-cache-mib 19456 --max-model-len 131072 --cc 4</text>
+<rect x="16" y="42" width="1008" height="62" rx="6" fill="#080F1E" stroke="#00B8D9" stroke-width="1"/>
+<text x="28" y="64" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#00F5FF">INFERRAX</text>
+<text x="102" y="64" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#FF2A85">v0.1.0</text>
+<rect x="160" y="51" width="78" height="17" rx="3" fill="#00F5FF"/>
+<text x="199" y="63" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#050811">METAL 4.1</text>
+<text x="580" y="64" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#00FF9C">◈ LIVE</text>
+<text x="638" y="64" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#E2E8F0">http://127.0.0.1:8085</text>
+<rect x="802" y="50" width="118" height="19" rx="3" fill="#FF2A85"/>
+<text x="861" y="63" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#FFFFFF">⚡ 160.1 tok/s</text>
+<text x="1012" y="64" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#00F5FF">UP 00:14:22</text>
+<text x="28" y="90" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#94A3B8">MODEL <tspan fill="#F8FAFC" font-weight="700">Mistral-Large-5-95B-A7B</tspan>   QUANT <tspan fill="#00F5FF" font-weight="700">mxfp4/auto</tspan>   CTX <tspan fill="#00F5FF">131,072</tspan>   SPEC <tspan fill="#00FF9C" font-weight="700">mtp (depth=3)</tspan>   KV <tspan fill="#A855F7">fp16</tspan>   SLOTS <tspan fill="#FF2A85" font-weight="700">1</tspan>/4</text>
+<rect x="16" y="114" width="498" height="132" rx="6" fill="#080F1E" stroke="#1E3A5F" stroke-width="1"/>
+<text x="28" y="132" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#00F5FF">◢ THROUGHPUT WAVEFORM</text>
+<text x="502" y="132" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#94A3B8"><tspan fill="#00F5FF" font-weight="700">160.1</tspan> avg <tspan fill="#A855F7">142.4</tspan> <tspan fill="#FF2A85" font-weight="700">pk:175.0</tspan></text>
+<text x="62" y="150" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">180</text>
+<text x="62" y="186" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B"> 90</text>
+<text x="62" y="222" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">  0</text>
+<line x1="68" y1="146" x2="500" y2="146" stroke="#1E293B" stroke-dasharray="2,4"/>
+<line x1="68" y1="184" x2="500" y2="184" stroke="#1E293B" stroke-dasharray="2,4"/>
+<line x1="68" y1="222" x2="500" y2="222" stroke="#334155"/>
+<polygon points="70,222 70,218 98,214 126,190 154,162 182,154 210,158 238,152 266,166 294,150 322,148 350,155 378,149 406,146 434,152 462,147 498,145 498,222" fill="url(#cyanGrad)" opacity="0.18"/>
+<polyline points="70,218 98,214 126,190 154,162 182,154 210,158 238,152 266,166 294,150 322,148 350,155 378,149 406,146 434,152 462,147 498,145" fill="none" stroke="url(#titleLine)" stroke-width="2.4" filter="url(#glowCyan)"/>
+<text x="28" y="239" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#94A3B8">TOKENS OUT <tspan fill="#00F5FF" font-weight="700">14,820</tspan>    REQUESTS <tspan fill="#F8FAFC" font-weight="700">18</tspan></text>
+<rect x="526" y="114" width="498" height="132" rx="6" fill="#080F1E" stroke="#1E3A5F" stroke-width="1"/>
+<text x="538" y="132" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#00FF9C">◢ UNIFIED MEMORY &amp; TTFT</text>
+<text x="1012" y="132" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" fill="#94A3B8"><tspan fill="#00FF9C" font-weight="700">23.1G</tspan> pk <tspan fill="#FFB800">23.2G</tspan></text>
+<text x="572" y="150" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">26G</text>
+<text x="572" y="186" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">13G</text>
+<text x="572" y="222" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B"> 0G</text>
+<line x1="578" y1="146" x2="1010" y2="146" stroke="#1E293B" stroke-dasharray="2,4"/>
+<line x1="578" y1="184" x2="1010" y2="184" stroke="#1E293B" stroke-dasharray="2,4"/>
+<line x1="578" y1="222" x2="1010" y2="222" stroke="#334155"/>
+<polygon points="580,222 580,214 610,195 640,178 670,166 700,162 730,160 760,159 790,159 820,158 850,158 880,158 910,158 940,158 970,158 1008,158 1008,222" fill="url(#greenGrad)" opacity="0.18"/>
+<polyline points="580,214 610,195 640,178 670,166 700,162 730,160 760,159 790,159 820,158 850,158 880,158 910,158 940,158 970,158 1008,158" fill="none" stroke="#00FF9C" stroke-width="2.4"/>
+<text x="538" y="239" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#94A3B8">TTFT <tspan fill="#A855F7" font-weight="700">166ms</tspan>  <tspan fill="#FF2A85">█</tspan><tspan fill="#00F5FF">▃▂▁▁▂▁▁▁▂▁▁▁▁▁</tspan>   <tspan fill="#00FF9C">0 B swap</tspan></text>
+<rect x="16" y="256" width="1008" height="68" rx="6" fill="#080F1E" stroke="#1E3A5F" stroke-width="1"/>
+<text x="28" y="274" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#A855F7">◢ SUBSYSTEM TELEMETRY</text>
+<text x="1012" y="274" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">APPLE SILICON // UNIFIED MEMORY</text>
+<text x="28" y="295" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.2"><tspan fill="#FFB800" font-weight="700">EXPERTS</tspan> <tspan fill="#FFB800">▰▰▰▰▰▰▰▰▰▰▰▰</tspan><tspan fill="#1E293B">▱▱</tspan> <tspan fill="#F8FAFC" font-weight="700">19.0/19.0 GiB</tspan> <tspan fill="#64748B">hit:96%</tspan></text>
+<text x="530" y="295" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.2"><tspan fill="#00FF9C" font-weight="700">PREFIX </tspan> <tspan fill="#00FF9C">▰▰▰▰▰▰▰▰▰▰▰</tspan><tspan fill="#1E293B">▱▱▱</tspan> <tspan fill="#00FF9C">3/4 slots</tspan> <tspan fill="#64748B">14H/4M 184k tok</tspan></text>
+<text x="28" y="315" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.2"><tspan fill="#A855F7" font-weight="700">SPEC   </tspan> <tspan fill="#A855F7">▰▰▰▰▰▰▰▰▰</tspan><tspan fill="#1E293B">▱▱▱▱▱</tspan> <tspan fill="#00F5FF" font-weight="700">66.4%</tspan> <tspan fill="#64748B">2,140/3,223 (rep:0)</tspan></text>
+<text x="530" y="315" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11.2"><tspan fill="#00F5FF" font-weight="700">UNIFIED</tspan> <tspan fill="#00FF9C">▰▰▰▰▰</tspan><tspan fill="#1E293B">▱▱▱▱▱▱▱▱▱</tspan> <tspan fill="#F8FAFC" font-weight="700">23.2/64.0 GiB</tspan> <tspan fill="#64748B">mtl:22.4G shr:2.3G</tspan></text>
+<rect x="16" y="334" width="1008" height="134" rx="6" fill="#080F1E" stroke="#1E3A5F" stroke-width="1"/>
+<text x="28" y="352" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#FF2A85">◢ LIVE NEURAL STREAM</text>
+<text x="1012" y="352" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#94A3B8"><tspan fill="#FF2A85" font-weight="700">1</tspan> active • <tspan fill="#F8FAFC" font-weight="700">18</tspan> total</text>
+<text x="28" y="375" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.4" fill="#CBD5E1"><tspan fill="#FF2A85" font-weight="700">◢ STREAM</tspan>  <tspan fill="#F8FAFC" font-weight="700">POST</tspan> /v1/chat/completions  37,627 in <tspan fill="#00FF9C">(37,292⚡)</tspan>  <tspan fill="#FF2A85">→</tspan>  284 out  <tspan fill="#00F5FF" font-weight="700">158.4 t/s</tspan>  <tspan fill="#00F5FF">▰▰▰▰▰</tspan><tspan fill="#1E293B">▱</tspan>  <tspan fill="#64748B">ttft  142ms</tspan>  <tspan fill="#00FF9C">⚡cache</tspan> <tspan fill="#A855F7">◈think</tspan></text>
+<text x="28" y="395" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.4" fill="#CBD5E1"><tspan fill="#64748B">23:58:14</tspan>  <tspan fill="#00FF9C" font-weight="700">200</tspan>  <tspan fill="#F8FAFC" font-weight="700">POST</tspan> /v1/chat/completions  37,292 in <tspan fill="#00FF9C">(36,800⚡)</tspan>  <tspan fill="#64748B">→</tspan>  322 out  <tspan fill="#00F5FF" font-weight="700">160.1 t/s</tspan>  <tspan fill="#00F5FF">▰▰▰▰▰▰</tspan>  <tspan fill="#64748B">ttft  166ms</tspan>  <tspan fill="#00FF9C">⚡cache</tspan> <tspan fill="#FFB800">⚙tool</tspan></text>
+<text x="28" y="415" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.4" fill="#CBD5E1"><tspan fill="#64748B">23:57:40</tspan>  <tspan fill="#00FF9C" font-weight="700">200</tspan>  <tspan fill="#F8FAFC" font-weight="700">POST</tspan> /v1/messages          22,760 in <tspan fill="#00FF9C">(22,748⚡)</tspan>  <tspan fill="#64748B">→</tspan>  418 out  <tspan fill="#00F5FF" font-weight="700">152.7 t/s</tspan>  <tspan fill="#00F5FF">▰▰▰▰▰</tspan><tspan fill="#1E293B">▱</tspan>  <tspan fill="#64748B">ttft  118ms</tspan>  <tspan fill="#00FF9C">⚡cache</tspan> <tspan fill="#A855F7">◈think</tspan></text>
+<text x="28" y="435" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.4" fill="#CBD5E1"><tspan fill="#64748B">23:56:52</tspan>  <tspan fill="#00FF9C" font-weight="700">200</tspan>  <tspan fill="#F8FAFC" font-weight="700">POST</tspan> /v1/chat/completions  18,596 in <tspan fill="#00FF9C">(18,579⚡)</tspan>  <tspan fill="#64748B">→</tspan>  612 out  <tspan fill="#00F5FF" font-weight="700">156.9 t/s</tspan>  <tspan fill="#00F5FF">▰▰▰▰▰</tspan><tspan fill="#1E293B">▱</tspan>  <tspan fill="#64748B">ttft  105ms</tspan>  <tspan fill="#00FF9C">⚡cache</tspan> <tspan fill="#A855F7">◈think</tspan></text>
+<text x="28" y="455" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.4" fill="#CBD5E1"><tspan fill="#64748B">23:55:19</tspan>  <tspan fill="#00FF9C" font-weight="700">200</tspan>  <tspan fill="#F8FAFC" font-weight="700">POST</tspan> /v1/chat/completions  17,304 in             <tspan fill="#64748B">→</tspan>  128 out  <tspan fill="#00F5FF" font-weight="700"> 91.1 t/s</tspan>  <tspan fill="#00F5FF">▰▰▰</tspan><tspan fill="#1E293B">▱▱▱</tspan>  <tspan fill="#64748B">ttft 1570ms</tspan>  <tspan fill="#A855F7">◈think</tspan></text>
+<text x="24" y="490" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B"><tspan fill="#00F5FF">OAI</tspan> http://127.0.0.1:8085/v1  │  <tspan fill="#A855F7">ANTHROPIC</tspan> http://127.0.0.1:8085  │  Ctrl-C: detach &amp; print session debrief</text>
+</svg>

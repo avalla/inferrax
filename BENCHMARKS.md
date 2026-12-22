@@ -12,6 +12,10 @@ All numbers below were measured directly on Apple Silicon hardware using release
 
 Reproduce with [`benchmarks/compare.py`](benchmarks/compare.py).
 
+<p align="center">
+  <img src="assets/benchmark_throughput.svg" alt="inferrax vs Apple MLX Decode Throughput" width="100%"/>
+</p>
+
 ---
 
 ## Model 1: Qwen4-35B-A3B (4-bit MoE — 35B total / 3B active)
@@ -50,6 +54,10 @@ Reproduce with [`benchmarks/compare.py`](benchmarks/compare.py).
 
 ### On-load Quantization Scaling (Mistral 5 95B-A7B, warm target bench, `quant_target_bench`)
 
+<p align="center">
+  <img src="assets/quant_scaling.svg" alt="On-load Metal 4.1 Weight Quantization Scaling" width="100%"/>
+</p>
+
 Re-quantizing dense/shared projections (`--quant`) on load yields real hardware bandwidth speedups on Apple Silicon rather than scalar fallback overhead:
 
 | Shared Weight Format (`--quant`) | Shared Weight RAM | Ordinary Decode (`lookahead=0`) | MTP Decode (`lookahead=3`) |
@@ -65,6 +73,10 @@ Re-quantizing dense/shared projections (`--quant`) on load yields real hardware 
 ---
 
 ## How `inferrax` Hosts a ~100B MoE Model in ~23 GiB (M5 Pro / 32–36 GiB Macs)
+
+<p align="center">
+  <img src="assets/benchmark_memory_m5pro.svg" alt="95B-A7B MoE Memory Residency Breakdown vs 36 GiB M5 Pro GPU Ceiling" width="100%"/>
+</p>
 
 A 95B-parameter MoE checkpoint takes **46.55 GiB** on disk. Conventional engines (Apple MLX, `llama.cpp`) map or materialize the entire model into unified memory (`42.62 GiB` peak in MLX above, forcing `+5.2 GiB` of macOS swap even on a 64 GiB M5 Max and completely failing to fit on 24–36 GiB Macs).
 
