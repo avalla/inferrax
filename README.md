@@ -11,7 +11,7 @@
 - **Zero Python / Zero Framework Overhead**: Single native arm64 binary compiled in Rust + Metal Shading Language + minimal Objective-C Metal bridge.
 - **2.2×–3.4× Faster than Apple MLX on Real Workloads** (M5 Max, 128-token coding & chat):
   - **Qwen4-35B-A3B (4-bit)**: **182.8 tok/s** ordinary greedy (**2.2×** MLX) and **274.9 tok/s** with MXFP4 DFlash2 (**3.37×** MLX, bit-exact greedy parity) in **12.5 GiB** RAM (vs 19.7 GiB MLX).
-  - **Mistral 5 95B-A7B (3-bit MoE + MTP, 46.55 GiB on disk)**: **91.1 tok/s** in **23.19 GiB** RAM and **160.1 tok/s** in **24.95 GiB** RAM (**2.7×** MLX's 58.8 tok/s while using **42–46% less memory** and **0 B swap**).
+  - **Mistral 5 95B-A7B (MoE + MTP, 46.55 GiB on disk)**: **91.1 tok/s** in **23.19 GiB** RAM and **160.1 tok/s** in **24.95 GiB** RAM (**2.7×** MLX's 58.8 tok/s while using **42–46% less memory** and **0 B swap**).
 - **Host ~100B-Class MoE Models on an M5 Pro (32–36 GiB)**: Bounded SLRU GPU expert slab pool loads only routed experts on demand (`top_k / 512`), overlaps selected-only storage I/O with GPU attention, and requantizes shared weights to `MXFP4` / `NVFP4` on load.
 - **Metal 4.1 Quantized Kernels (12 Formats + Dynamic Activation Quant)**: `BF16`, `FP16`, `Int8/Int4` affine, `MXFP8/MXFP4`, `NVFP8/NVFP4`, `Int8Row/Int4Row` with 4-row SIMD decode GEMV (`quant_simt_q512`) and Metal 4.1 NAX `128×64` prefill GEMM (`--quant`, `--act-quant`).
 - **Built-in OpenAI + Anthropic API Server**: `POST /v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health` — with SSE streaming, graded reasoning effort (`off`/`low`/`medium`/`high`/`xhigh`), tool calling parsers (Qwen XML + Mistral `[TOOL_CALLS]` + JSON), multimodal text-mode normalization, and **multi-checkpoint rolling prefix caching** that survives tool-call formatting changes, stop-sequence aborts, and earlier message/multimodal edits.
@@ -31,7 +31,7 @@ See **[BENCHMARKS.md](BENCHMARKS.md)** for full methodology, quantization scalin
 | **inferrax** (ordinary greedy, bounded MoE cache) | **182.8 tok/s** *(2.2×)* | **181.1 tok/s** *(2.1×)* | **11.0–12.5 GiB** |
 | **inferrax + DFlash2** (`mxfp4`, exact greedy parity) | **274.9 tok/s** *(3.37×)* | **227.5 tok/s** *(2.68×)* | **12.51 GiB** |
 
-### Model 2 — Mistral 5 95B-A7B (3-bit MoE + MTP, 46.55 GiB on disk, 128 output tokens)
+### Model 2 — Mistral 5 95B-A7B (MoE + MTP, 46.55 GiB on disk, 128 output tokens)
 
 | Engine & Configuration | Warm Decode | Warm TTFT | Peak Phys Footprint | Swap Added |
 | --- | ---: | ---: | ---: | ---: |

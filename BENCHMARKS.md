@@ -34,7 +34,7 @@ Reproduce with [`benchmarks/compare.py`](benchmarks/compare.py).
 
 ---
 
-## Model 2: Mistral 5 95B-A7B (3-bit MoE + MTP — 95B total / 7B active)
+## Model 2: Mistral 5 95B-A7B (MoE + MTP — 95B total / 7B active)
 
 - **Checkpoint**: Mistral Large 5 architecture (`mistral_large5`, 40 layers, 512 routed experts/layer, 10 active/token, hybrid multi-step GDP + sparse-indexer MQA + 3-stream wide residual + native MTP head), **46.55 GiB on disk** (`1,753` tensors)
 - **Workload**: Realistic Python Dijkstra algorithm coding prompt (`max_tokens=128`, greedy decoding, OpenAI SSE streaming via `inferrax serve` vs direct `omlx` / `mlx 0.32.5` generation)
