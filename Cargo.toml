@@ -1,0 +1,16 @@
+[package]
+name = "inferrax"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "Apache-2.0"
+description = "Inference-only Metal kernels for Apple Silicon"
+publish = false
+
+[dependencies]
+half = "2.7"
+memmap2 = "0.9"
+safetensors = "0.7"
+surgecore = { path = "vendor/surgecore" }
+serde_json = "1"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }

@@ -1,0 +1,8 @@
+# Rust-only package for the unmodified EasyDeL scheduling and KV modules.
+[package]
+name = "surgecore"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
