@@ -160,3 +160,9 @@ Pass `--plain` / `--no-tui` if you prefer scrolling one-line logs over the live 
 - **Inference only** — no training, LoRA fine-tuning, or general autograd tensor graph.
 - **Text-only runtime** — multimodal attachments (images, audio, video, documents) in OpenAI/Anthropic payloads are deterministically normalized to text placeholders so multi-turn prefix caching remains intact, rather than running vision encoders.
 - **Checkpoints must be trusted, local, and immutable** while memory-mapped (enforced in the Rust `unsafe fn Checkpoint::open` contract).
+
+---
+
+## License
+
+`inferrax` is licensed under the **[MIT License](LICENSE)** (see [`vendor/surgecore`](vendor/surgecore/README.md) for the vendored scheduler crate's license).
