@@ -1140,7 +1140,7 @@ impl Checkpoint {
         switch_names: &[String; 3],
         unique_ids: &[u32],
         hot_ids: &[u32],
-        expected_bytes: u32,
+        expected_bytes: [u32; 3],
     ) -> Result<([[u64; 3]; 256], Vec<*mut std::ffi::c_void>), String> {
         let Some(cache) = &self.experts else {
             return Err("batched prefill MoE requires an active expert cache".into());
@@ -1160,7 +1160,7 @@ impl Checkpoint {
                     for (j, name) in switch_names.iter().enumerate() {
                         let ready = rw
                             .ready_addrs(name)
-                            .is_some_and(|arr| arr[id].0 != 0 && arr[id].1 == expected_bytes);
+                            .is_some_and(|arr| arr[id].0 != 0 && arr[id].1 == expected_bytes[j]);
                         if ready {
                             if attempt == 0 {
                                 let _ = rw.get_scan(name, id)?;
@@ -1210,7 +1210,9 @@ impl Checkpoint {
             let (g, gl) = tg[id];
             let (u, ul) = tu[id];
             let (d, dl) = td[id];
-            if g == 0 || u == 0 || d == 0 || gl != expected_bytes || ul != expected_bytes || dl != expected_bytes {
+            if g == 0 || u == 0 || d == 0
+                || gl != expected_bytes[0] || ul != expected_bytes[1] || dl != expected_bytes[2]
+            {
                 return Err(format!("expert {id} incomplete after bulk load"));
             }
             addrs[id] = [g, u, d];

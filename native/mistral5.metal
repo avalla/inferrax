@@ -2640,7 +2640,7 @@ kernel void m5_prefill_moe_select(constant M5MoeShape &s [[buffer(0)]],
     }
 }
 
-#if __METAL_VERSION__ >= 400
+#if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 inline void prefill_load_bf16_tile(device const ushort *w_bf16,
                                    threadgroup half *W_tg,
                                    int n0, int k, uint N, uint K, uint tid) {

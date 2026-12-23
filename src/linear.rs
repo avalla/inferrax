@@ -57,6 +57,7 @@ pub(crate) struct Packed {
     pub offset: usize,
     pub gpu_addr: u64,
     pub quant: Option<(crate::quant::QuantFormat, f32)>,
+    pub expanded_g64: bool,
     owned: bool,
 }
 
@@ -134,6 +135,7 @@ impl ExpertBuffer {
             offset,
             gpu_addr: slab.gpu_addr.saturating_add(offset as u64),
             quant: None,
+            expanded_g64: false,
             owned: false,
         };
         Self { packed, contents: ptr, slab: Some((slab, slab_id, free)) }
@@ -313,8 +315,13 @@ impl NativeProjection {
                 packed_offset: m.packed.map_or(0, |p| p.offset),
             });
         }
+        let mut layout = Layout::checked(m.width, m.rows, m.dtype, m.data.len(), m.affine)?;
+        if m.packed.is_some_and(|p| p.expanded_g64) {
+            layout.group = 64;
+            layout.param_stride *= 2;
+        }
         Ok(Self {
-            layout: Layout::checked(m.width, m.rows, m.dtype, m.data.len(), m.affine)?,
+            layout,
             rows: m.rows, x: ptr::null(), data: m.data.as_ptr(),
             scales: m.affine.map_or(ptr::null(), |a| a.scales.as_ptr()),
             biases: m.affine.map_or(ptr::null(), |a| a.biases.as_ptr()),
@@ -422,6 +429,7 @@ impl Linear {
             offset: 0,
             gpu_addr: 0,
             quant: Some((fmt, tensor_scale)),
+            expanded_g64: false,
             owned: true,
         })
     }
@@ -502,22 +510,53 @@ impl Linear {
         let handle = unsafe { emlx_expert_storage(self.handle.as_ptr(), weights, params, bytes, &mut data) };
         let handle = NonNull::new(handle)?;
         let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
-        let packed = Packed { handle, bytes, offset: 0, gpu_addr, quant: None, owned: true };
+        let packed = Packed { handle, bytes, offset: 0, gpu_addr, quant: None, expanded_g64: false, owned: true };
         Some(ExpertBuffer { packed, contents: NonNull::new(data)?, slab: None })
     }
 
     pub(crate) fn pack(&self, width: usize, data: &[u8], affine: Option<Affine<'_>>, budget: usize) -> Option<Packed> {
         let (scales, biases) = affine.map_or((&[][..], &[][..]), |q| (q.scales, q.biases));
         if data.is_empty() || data.len() > budget || scales.len() != biases.len() { return None; }
+        // Bit-exact promotion of 8-bit group-128 BF16 affine weights (e.g. Qwen4 oQ4e
+        // shared_expert) into 8-bit group-64 layout by duplicating each BF16 scale/bias pair.
+        // Enables vectorized 8-bit SIMD, Resident GPU MoE, and batched prefill with zero precision loss.
+        let promote_g128 = affine.is_some_and(|q| {
+            q.bits == 8
+                && q.group == 128
+                && q.dtype == Dtype::BF16
+                && width > 0
+                && width <= 32_768
+                && width.is_multiple_of(128)
+                && data.len() / width <= 32_768
+                && scales.len().is_multiple_of(2)
+        });
+        let (exp_scales, exp_biases);
+        let (s_slice, b_slice, expanded_g64) = if promote_g128 {
+            let mut es = Vec::with_capacity(scales.len() * 2);
+            for ch in scales.chunks_exact(2) {
+                es.extend_from_slice(ch);
+                es.extend_from_slice(ch);
+            }
+            let mut eb = Vec::with_capacity(biases.len() * 2);
+            for ch in biases.chunks_exact(2) {
+                eb.extend_from_slice(ch);
+                eb.extend_from_slice(ch);
+            }
+            exp_scales = es;
+            exp_biases = eb;
+            (exp_scales.as_slice(), exp_biases.as_slice(), true)
+        } else {
+            (scales, biases, false)
+        };
         let lanes = affine.is_some_and(|q| q.lane_packed(width));
         let mut bytes = 0;
         // SAFETY: source slices cover all requested bytes. The bridge checks
         // alignment and capacity and copies the slices before returning.
         let handle = unsafe { emlx_pack_weights(self.handle.as_ptr(), data.as_ptr(), data.len(),
-            scales.as_ptr(), biases.as_ptr(), scales.len(), budget, &mut bytes, lanes) };
+            s_slice.as_ptr(), b_slice.as_ptr(), s_slice.len(), budget, &mut bytes, lanes) };
         NonNull::new(handle).map(|handle| {
             let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
-            Packed { handle, bytes, offset: 0, gpu_addr, quant: None, owned: true }
+            Packed { handle, bytes, offset: 0, gpu_addr, quant: None, expanded_g64, owned: true }
         })
     }
 
@@ -534,7 +573,7 @@ impl Linear {
         };
         NonNull::new(handle).map(|handle| {
             let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
-            Packed { handle, bytes: data.len(), offset, gpu_addr, quant: None, owned: true }
+            Packed { handle, bytes: data.len(), offset, gpu_addr, quant: None, expanded_g64: false, owned: true }
         })
     }
 
@@ -678,6 +717,9 @@ impl Linear {
             if let Some((fmt, tensor_scale)) = job.packed.and_then(|p| p.quant) {
                 layout.quant_fmt = 1 + (fmt as u32);
                 layout.tensor_scale = tensor_scale;
+            } else if job.packed.is_some_and(|p| p.expanded_g64) {
+                layout.group = 64;
+                layout.param_stride *= 2;
             }
             let mut output = Vec::new();
             output.try_reserve_exact(job.rows).map_err(|e| e.to_string())?;

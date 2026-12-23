@@ -1672,7 +1672,7 @@ kernel void affine_byte_k4(device const float *x [[buffer(0)]],
     else affine_byte_k4_impl<1>(x, weights, y, s, scales, biases, rows, row, lane, sg, partials);
 }
 
-#if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+#if __METAL_VERSION__ >= 410 && defined(__HAVE_TENSOR__) && defined(__HAVE_PACKED_NUMERIC__)
 // Zero-Prep Metal 4.1 Hardware uint4b_format NAX with Dual-Half FP22 (~FP32)
 // Precision for sequential 4-bit BF16 group-64 projections (M = 1..=16).
 // Cooperatively loads 4 groups (256 cols) of X directly from device float* into

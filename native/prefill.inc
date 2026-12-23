@@ -169,6 +169,7 @@ enum { PrefillSlabMax = 1024, PrefillMaxSlots = 8192 };
     id<MTLComputePipelineState> pso_moe_gate_up_u4_g32;
     id<MTLComputePipelineState> pso_moe_down_u4;
     id<MTLComputePipelineState> pso_moe_down_u4_g32;
+    id<MTLComputePipelineState> pso_moe_down_u5;
     id<MTLComputePipelineState> pso_shared_gate_up_u4;
     id<MTLComputePipelineState> pso_shared_gate_up_q8;
     id<MTLComputePipelineState> pso_scale_init;
@@ -214,6 +215,7 @@ static bool prefill_ensure_psos(EmlxLinear *linear, EmlxPrefillArena *a) {
     a->pso_moe_gate_up_u4_g32 = prefill_pso(dev, fast, @"prefill_moe_gate_up_u4_g32");
     a->pso_moe_down_u4        = prefill_pso(dev, fast, @"prefill_moe_down_u4");
     a->pso_moe_down_u4_g32    = prefill_pso(dev, fast, @"prefill_moe_down_u4_g32");
+    a->pso_moe_down_u5        = prefill_pso(dev, fast, @"prefill_moe_down_u5");
     a->pso_shared_gate_up_u4  = prefill_pso(dev, fast, @"prefill_shared_gate_up_u4");
     a->pso_shared_gate_up_q8  = prefill_pso(dev, fast, @"prefill_shared_gate_up_q8");
     a->pso_scale_init         = prefill_pso(dev, safe, @"prefill_scale_init");
@@ -225,7 +227,7 @@ static bool prefill_ensure_psos(EmlxLinear *linear, EmlxPrefillArena *a) {
                      a->pso_delta_conv && a->pso_delta_prepare && a->pso_delta_update && a->pso_delta_gate &&
                      a->pso_gqa_prepare && a->pso_gqa_flash_nax && a->pso_router_select_256 &&
                      a->pso_moe_gate_up_u4 && a->pso_moe_gate_up_u4_g32 &&
-                     a->pso_moe_down_u4 && a->pso_moe_down_u4_g32 &&
+                     a->pso_moe_down_u4 && a->pso_moe_down_u4_g32 && a->pso_moe_down_u5 &&
                      a->pso_shared_gate_up_u4 && a->pso_shared_gate_up_q8 &&
                      a->pso_scale_init && a->pso_moe_wave_add && a->pso_accum_inject);
     return a->psos_ready;
@@ -418,7 +420,7 @@ static bool prefill_encode_proj(id<MTLComputeCommandEncoder> enc, EmlxPrefillAre
 bool emlx_prefill_supported(void *handle) {
     @autoreleasepool {
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
-        if (!linear || !linear->has_metal41) return false;
+        if (!linear || !linear->has_metal40) return false;
         EmlxPrefillArena *a = (EmlxPrefillArena *)linear->prefill_arena;
         if (!a) {
             a = [EmlxPrefillArena new];
@@ -1011,6 +1013,7 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 bool routed_g32 = (desc->flags & 4u) != 0u;
+                bool routed_q5  = (desc->flags & 8u) != 0u;
                 [enc setComputePipelineState:routed_g32 ? a->pso_moe_gate_up_u4_g32 : a->pso_moe_gate_up_u4];
                 [enc setBuffer:a->moe_x_h offset:0 atIndex:0];
                 [enc setBuffer:a->moe_x_sum offset:0 atIndex:1];
@@ -1022,7 +1025,8 @@ bool emlx_prefill_layer_moe(void *handle, const PrefillMoeDesc *desc, char *erro
                 [enc dispatchThreadgroups:MTLSizeMake((hidden + 63u) / 64u, wv->num_tiles, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:routed_g32 ? a->pso_moe_down_u4_g32 : a->pso_moe_down_u4];
+                [enc setComputePipelineState:routed_q5 ? a->pso_moe_down_u5
+                                                       : (routed_g32 ? a->pso_moe_down_u4_g32 : a->pso_moe_down_u4)];
                 [enc setBuffer:a->moe_h offset:0 atIndex:0];
                 [enc setBuffer:a->moe_h_sum offset:0 atIndex:1];
                 [enc setBuffer:a->moe_table offset:0 atIndex:2];

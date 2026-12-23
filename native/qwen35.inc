@@ -216,7 +216,7 @@ static EmlxQ35State *q35_ensure_pipelines(EmlxLinear *linear, char *error, size_
             return nil;
         }
     }
-    if (linear->has_metal41) {
+    if (linear->has_metal40) {
         id<MTLLibrary> fast = linear->nax_library ?: lib;
         id<MTLFunction> fnNax = [fast newFunctionWithName:@"q35_q2_g128_nax"];
         if (fnNax) {

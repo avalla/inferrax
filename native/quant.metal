@@ -159,7 +159,7 @@ inline float4 quant_load_x_f4(device const uchar *A, ulong elem_off) {
 
 inline void quant_store_y(device uchar *C, ulong elem_off, float v, uint out_f16) {
     if (out_f16 != 0u) {
-        reinterpret_cast<device half *>(C)[elem_off] = half(v);
+        reinterpret_cast<device half *>(C)[elem_off] = half(clamp(v, -65504.0f, 65504.0f));
     } else {
         reinterpret_cast<device float *>(C)[elem_off] = v;
     }
@@ -442,19 +442,19 @@ inline void quant_simt_quads512_impl(device const uchar *A,
             }
             if (QUANT_M_TILE == 1u) {
                 ulong ao = ulong(m0) * K + k_off;
-                half4 xa = quant_load_x_h4(A, ao);
-                half4 xb = quant_load_x_h4(A, ao + 4);
-                half4 xc = quant_load_x_h4(A, ao + 8);
-                half4 xd = quant_load_x_h4(A, ao + 12);
+                float4 xa = quant_load_x_f4(A, ao);
+                float4 xb = quant_load_x_f4(A, ao + 4);
+                float4 xc = quant_load_x_f4(A, ao + 8);
+                float4 xd = quant_load_x_f4(A, ao + 12);
                 half4 wa, wb, wc, wd;
                 quant_q512_unpack16_h4<FMT>(p0, wa, wb, wc, wd);
-                float d0 = float(dot(wa, xa)) + float(dot(wb, xb)) + float(dot(wc, xc)) + float(dot(wd, xd));
+                float d0 = dot(float4(wa), xa) + dot(float4(wb), xb) + dot(float4(wc), xc) + dot(float4(wd), xd);
                 quant_q512_unpack16_h4<FMT>(p1, wa, wb, wc, wd);
-                float d1 = float(dot(wa, xa)) + float(dot(wb, xb)) + float(dot(wc, xc)) + float(dot(wd, xd));
+                float d1 = dot(float4(wa), xa) + dot(float4(wb), xb) + dot(float4(wc), xc) + dot(float4(wd), xd);
                 quant_q512_unpack16_h4<FMT>(p2, wa, wb, wc, wd);
-                float d2 = float(dot(wa, xa)) + float(dot(wb, xb)) + float(dot(wc, xc)) + float(dot(wd, xd));
+                float d2 = dot(float4(wa), xa) + dot(float4(wb), xb) + dot(float4(wc), xc) + dot(float4(wd), xd);
                 quant_q512_unpack16_h4<FMT>(p3, wa, wb, wc, wd);
-                float d3 = float(dot(wa, xa)) + float(dot(wb, xb)) + float(dot(wc, xc)) + float(dot(wd, xd));
+                float d3 = dot(float4(wa), xa) + dot(float4(wb), xb) + dot(float4(wc), xc) + dot(float4(wd), xd);
                 if constexpr (FMT == 11) {
                     acc[0][0] += d0; acc[0][1] += d1; acc[0][2] += d2; acc[0][3] += d3;
                 } else {
@@ -464,57 +464,25 @@ inline void quant_simt_quads512_impl(device const uchar *A,
                     acc[0][3] = fma(d3, sc3, acc[0][3]);
                 }
             } else {
-                // Preload & convert all M=2..4 activation chunks ONCE into half4 registers
-                // (16 half4 = 32 regs total) AND decode each weight row ONCE -> zero redundant
-                // x loads/casts AND zero redundant 4-bit weight decodes!
-                half4 xa[4], xb[4], xc[4], xd[4];
+                // Full FP32 dot product avoids FP16 intermediate overflow (>65504) on
+                // large outlier activations while keeping 4-row weight reuse across M=2..4.
+                uint2 ps[4] = {p0, p1, p2, p3};
+                float scs[4] = {sc0, sc1, sc2, sc3};
                 #pragma clang loop unroll(full)
-                for (uint i = 0; i < QUANT_M_TILE; ++i) {
-                    uint mr = min(m0 + i, p.M - 1);
-                    ulong ao = ulong(mr) * K + k_off;
-                    xa[i] = quant_load_x_h4(A, ao);
-                    xb[i] = quant_load_x_h4(A, ao + 4);
-                    xc[i] = quant_load_x_h4(A, ao + 8);
-                    xd[i] = quant_load_x_h4(A, ao + 12);
-                }
-                {
+                for (uint r = 0; r < 4; ++r) {
                     half4 wa, wb, wc, wd;
-                    quant_q512_unpack16_h4<FMT>(p0, wa, wb, wc, wd);
+                    quant_q512_unpack16_h4<FMT>(ps[r], wa, wb, wc, wd);
+                    float4 fa = float4(wa), fb = float4(wb), fc = float4(wc), fd = float4(wd);
                     #pragma clang loop unroll(full)
                     for (uint i = 0; i < QUANT_M_TILE; ++i) {
-                        float d = float(dot(wa, xa[i])) + float(dot(wb, xb[i])) + float(dot(wc, xc[i])) + float(dot(wd, xd[i]));
-                        if constexpr (FMT == 11) acc[i][0] += d;
-                        else acc[i][0] = fma(d, sc0, acc[i][0]);
-                    }
-                }
-                {
-                    half4 wa, wb, wc, wd;
-                    quant_q512_unpack16_h4<FMT>(p1, wa, wb, wc, wd);
-                    #pragma clang loop unroll(full)
-                    for (uint i = 0; i < QUANT_M_TILE; ++i) {
-                        float d = float(dot(wa, xa[i])) + float(dot(wb, xb[i])) + float(dot(wc, xc[i])) + float(dot(wd, xd[i]));
-                        if constexpr (FMT == 11) acc[i][1] += d;
-                        else acc[i][1] = fma(d, sc1, acc[i][1]);
-                    }
-                }
-                {
-                    half4 wa, wb, wc, wd;
-                    quant_q512_unpack16_h4<FMT>(p2, wa, wb, wc, wd);
-                    #pragma clang loop unroll(full)
-                    for (uint i = 0; i < QUANT_M_TILE; ++i) {
-                        float d = float(dot(wa, xa[i])) + float(dot(wb, xb[i])) + float(dot(wc, xc[i])) + float(dot(wd, xd[i]));
-                        if constexpr (FMT == 11) acc[i][2] += d;
-                        else acc[i][2] = fma(d, sc2, acc[i][2]);
-                    }
-                }
-                {
-                    half4 wa, wb, wc, wd;
-                    quant_q512_unpack16_h4<FMT>(p3, wa, wb, wc, wd);
-                    #pragma clang loop unroll(full)
-                    for (uint i = 0; i < QUANT_M_TILE; ++i) {
-                        float d = float(dot(wa, xa[i])) + float(dot(wb, xb[i])) + float(dot(wc, xc[i])) + float(dot(wd, xd[i]));
-                        if constexpr (FMT == 11) acc[i][3] += d;
-                        else acc[i][3] = fma(d, sc3, acc[i][3]);
+                        uint mr = min(m0 + i, p.M - 1);
+                        ulong ao = ulong(mr) * K + k_off;
+                        float d = dot(fa, quant_load_x_f4(A, ao))
+                                + dot(fb, quant_load_x_f4(A, ao + 4))
+                                + dot(fc, quant_load_x_f4(A, ao + 8))
+                                + dot(fd, quant_load_x_f4(A, ao + 12));
+                        if constexpr (FMT == 11) acc[i][r] += d;
+                        else acc[i][r] = fma(d, scs[r], acc[i][r]);
                     }
                 }
             }
@@ -559,15 +527,15 @@ inline void quant_simt_quads512_impl(device const uchar *A,
             for (uint r = 0; r < 4; ++r) {
                 half4 wa, wb, wc, wd;
                 quant_q512_unpack16_h4<FMT>(ps[r], wa, wb, wc, wd);
+                float4 fa = float4(wa), fb = float4(wb), fc = float4(wc), fd = float4(wd);
                 #pragma clang loop unroll(full)
                 for (uint i = 0; i < QUANT_M_TILE; ++i) {
                     uint mr = min(m0 + i, p.M - 1);
                     ulong ao = ulong(mr) * K + k_off;
-                    half4 xa = quant_load_x_h4(A, ao);
-                    half4 xb = quant_load_x_h4(A, ao + 4);
-                    half4 xc = quant_load_x_h4(A, ao + 8);
-                    half4 xd = quant_load_x_h4(A, ao + 12);
-                    float d = float(dot(wa, xa)) + float(dot(wb, xb)) + float(dot(wc, xc)) + float(dot(wd, xd));
+                    float d = dot(fa, quant_load_x_f4(A, ao))
+                            + dot(fb, quant_load_x_f4(A, ao + 4))
+                            + dot(fc, quant_load_x_f4(A, ao + 8))
+                            + dot(fd, quant_load_x_f4(A, ao + 12));
                     acc[i][r] = fma(d, scs[r], fma(sx[i], bis[r], acc[i][r]));
                 }
             }
@@ -1172,7 +1140,7 @@ kernel void quant_cast_f32_to_f16(device const float *src [[buffer(0)]],
                                   device half *dst [[buffer(1)]],
                                   constant uint &count [[buffer(2)]],
                                   uint gid [[thread_position_in_grid]]) {
-    if (gid < count) dst[gid] = half(src[gid]);
+    if (gid < count) dst[gid] = half(clamp(src[gid], -65504.0f, 65504.0f));
 }
 
 kernel void quant_cast_f32_to_bf16(device const float *src [[buffer(0)]],

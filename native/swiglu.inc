@@ -43,7 +43,7 @@ static bool expert_grid(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder
         for (size_t j = 0; j < 3; ++j) {
             const Projection *p = &b->jobs[j];
             Layout s = p->layout;
-            if (!p->packed || s.bits != 4 || s.group != 64 || s.format != 2) return false;
+            if (!p->packed || s.quant_fmt != 0u || s.bits != 4 || s.group != 64 || s.format != 2) return false;
             id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)p->packed;
             if (p->packed_offset > buffer.length || buffer.length - p->packed_offset < width * hidden / 16 * 9) return false;
         }

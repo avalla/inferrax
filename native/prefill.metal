@@ -86,7 +86,7 @@ kernel void prefill_moe_gather_x(device const half4 *x_h [[buffer(0)]],
     if (tid < G) out_sum[ulong(slot) * G + tid] = x_sum[ulong(tok) * G + tid];
 }
 
-#if __METAL_VERSION__ >= 400
+#if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 inline half4 prefill_decode_u4_u16(ushort pk) {
     return half4(half(pk & 15u), half((pk >> 4) & 15u),
                  half((pk >> 8) & 15u), half((pk >> 12) & 15u));
@@ -147,6 +147,43 @@ inline void prefill_load_u4_g32_tile(device const uchar *w_u4,
         dst4[1] = prefill_decode_u4_u16(pk.y) * sc + bi;
         dst4[2] = prefill_decode_u4_u16(pk.z) * sc + bi;
         dst4[3] = prefill_decode_u4_u16(pk.w) * sc + bi;
+    }
+}
+
+// Double-buffered 64x64 5-bit group-64 affine tile loader into threadgroup half[64*64] (8 KB).
+// 128 threads (NSG=4): each thread loads 2 rows x 16 elems (80 bits = 10 bytes) + 1 scale/bias.
+inline void prefill_load_u5_tile(device const uchar *w_u5,
+                                 device const ushort *scales,
+                                 device const ushort *biases,
+                                 threadgroup half *W_tg,
+                                 int n0, int k, uint N, uint K, uint tid) {
+    uint G = K >> 6;
+    uint g = uint(k) >> 6;
+    uint r_base = tid >> 2;  // 0..31
+    uint chunk  = tid & 3u;  // 0..3 (16 elems = 10 bytes each)
+    ulong row_bytes = (ulong(K) >> 3) * 5ul;
+    ulong byte_off = ulong((uint(k) + chunk * 16u) >> 4) * 10ul;
+    #pragma clang loop unroll(full)
+    for (uint pass = 0; pass < 2u; ++pass) {
+        uint r_local = r_base + pass * 32u;
+        uint row_g = min(uint(n0) + r_local, N - 1u);
+        ulong sb_idx = ulong(row_g) * G + g;
+        half sc = half(as_type<bfloat>(scales[sb_idx]));
+        half bi = half(as_type<bfloat>(biases[sb_idx]));
+        device const uchar *p10 = w_u5 + ulong(row_g) * row_bytes + byte_off;
+        ulong lo = ulong(p10[0]) | (ulong(p10[1]) << 8) | (ulong(p10[2]) << 16)
+                 | (ulong(p10[3]) << 24) | (ulong(p10[4]) << 32);
+        ulong hi = ulong(p10[5]) | (ulong(p10[6]) << 8) | (ulong(p10[7]) << 16)
+                 | (ulong(p10[8]) << 24) | (ulong(p10[9]) << 32);
+        threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_local * 64u + chunk * 16u);
+        dst4[0] = half4(half(uint(lo) & 31u), half(uint(lo >> 5) & 31u),
+                        half(uint(lo >> 10) & 31u), half(uint(lo >> 15) & 31u)) * sc + bi;
+        dst4[1] = half4(half(uint(lo >> 20) & 31u), half(uint(lo >> 25) & 31u),
+                        half(uint(lo >> 30) & 31u), half(uint(lo >> 35) & 31u)) * sc + bi;
+        dst4[2] = half4(half(uint(hi) & 31u), half(uint(hi >> 5) & 31u),
+                        half(uint(hi >> 10) & 31u), half(uint(hi >> 15) & 31u)) * sc + bi;
+        dst4[3] = half4(half(uint(hi >> 20) & 31u), half(uint(hi >> 25) & 31u),
+                        half(uint(hi >> 30) & 31u), half(uint(hi >> 35) & 31u)) * sc + bi;
     }
 }
 
@@ -771,7 +808,7 @@ kernel void prefill_gqa_prepare(constant PrefillGqaParams &s [[buffer(0)]],
     }
 }
 
-#if __METAL_VERSION__ >= 400
+#if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 // 4-Q-Head-Shared Half-KV Hardware Metal 4.1 NAX FlashAttention for prefill (dk % 64 == 0, dk <= 256).
 // BM=64 (4 Q heads x 16 tokens when (heads/nk)%4==0, else 1 Q head x 64 tokens) x BK=64 x BD=64, NSG=8.
 // Reads Q, K, and V directly from device half* via hardware NAX DMA (ZERO tg_q, ZERO tg_kv,
@@ -1044,7 +1081,7 @@ kernel void prefill_router_select_256(constant ResidentMoE &s [[buffer(0)]],
     }
 }
 
-#if __METAL_VERSION__ >= 400
+#if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 // Hardware Metal 4.1 Double-Buffered Hybrid TG-Dequant + FP16 NAX Grouped MoE gate+up+SiLU!
 // Supports both 4-bit group-64 (G32=false) and 4-bit group-32 (G32=true) with zero duplication.
 template <bool G32>
@@ -1171,15 +1208,16 @@ kernel void prefill_moe_gate_up_u4_g32(device half *x_h [[buffer(0)]],
 }
 
 // Hardware Metal 4.1 Double-Buffered Hybrid TG-Dequant + FP16 NAX Grouped MoE down projection!
-template <bool G32>
-inline void prefill_moe_down_u4_impl(device half *h_in,
-                                     device const ResidentPlane *table,
-                                     device const PrefillMoeTile *tiles,
-                                     device float *out,
-                                     constant PrefillMoeParams &p,
-                                     threadgroup half (*W_tg)[64 * 64],
-                                     uint2 tgid,
-                                     uint tid) {
+// Mode 0 = 4-bit g64, Mode 1 = 4-bit g32, Mode 2 = 5-bit g64.
+template <int Mode>
+inline void prefill_moe_down_impl(device half *h_in,
+                                  device const ResidentPlane *table,
+                                  device const PrefillMoeTile *tiles,
+                                  device float *out,
+                                  constant PrefillMoeParams &p,
+                                  threadgroup half (*W_tg)[64 * 64],
+                                  uint2 tgid,
+                                  uint tid) {
     constexpr int BM = 64, BN = 64, BK = 64, NSG = 4;
 
     if (tgid.y >= p.num_tiles) return;
@@ -1192,9 +1230,10 @@ inline void prefill_moe_down_u4_impl(device half *h_in,
 
     ResidentPlane plane = table[tile.expert_id];
     ulong elems = ulong(p.hidden) * p.width;
-    ulong p_stride = G32 ? (elems / 32u) : (elems / 64u);
-    device const uchar *d_u4 = reinterpret_cast<device const uchar *>(plane.down);
-    device const ushort *d_sc = reinterpret_cast<device const ushort *>(plane.down + elems / 8u);
+    ulong w_words = (Mode == 2) ? ((elems / 32u) * 5u) : (elems / 8u);
+    ulong p_stride = (Mode == 1) ? (elems / 32u) : (elems / 64u);
+    device const uchar *d_w = reinterpret_cast<device const uchar *>(plane.down);
+    device const ushort *d_sc = reinterpret_cast<device const ushort *>(plane.down + w_words);
     device const ushort *d_bi = d_sc + p_stride;
 
     int K = int(p.hidden);
@@ -1210,8 +1249,9 @@ inline void prefill_moe_down_u4_impl(device half *h_in,
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
 
-    if (G32) prefill_load_u4_g32_tile(d_u4, d_sc, d_bi, W_tg[0], n0, 0, p.width, p.hidden, tid);
-    else     prefill_load_u4_tile(d_u4, d_sc, d_bi, W_tg[0], n0, 0, p.width, p.hidden, tid);
+    if constexpr (Mode == 2)      prefill_load_u5_tile(d_w, d_sc, d_bi, W_tg[0], n0, 0, p.width, p.hidden, tid);
+    else if constexpr (Mode == 1) prefill_load_u4_g32_tile(d_w, d_sc, d_bi, W_tg[0], n0, 0, p.width, p.hidden, tid);
+    else                          prefill_load_u4_tile(d_w, d_sc, d_bi, W_tg[0], n0, 0, p.width, p.hidden, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int buf = 0;
@@ -1222,8 +1262,9 @@ inline void prefill_moe_down_u4_impl(device half *h_in,
         else          op.run(tA, tW1, acc);
         int next_k = k + BK;
         if (next_k < K) {
-            if (G32) prefill_load_u4_g32_tile(d_u4, d_sc, d_bi, W_tg[buf ^ 1], n0, next_k, p.width, p.hidden, tid);
-            else     prefill_load_u4_tile(d_u4, d_sc, d_bi, W_tg[buf ^ 1], n0, next_k, p.width, p.hidden, tid);
+            if constexpr (Mode == 2)      prefill_load_u5_tile(d_w, d_sc, d_bi, W_tg[buf ^ 1], n0, next_k, p.width, p.hidden, tid);
+            else if constexpr (Mode == 1) prefill_load_u4_g32_tile(d_w, d_sc, d_bi, W_tg[buf ^ 1], n0, next_k, p.width, p.hidden, tid);
+            else                          prefill_load_u4_tile(d_w, d_sc, d_bi, W_tg[buf ^ 1], n0, next_k, p.width, p.hidden, tid);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             buf ^= 1;
         }
@@ -1244,7 +1285,7 @@ kernel void prefill_moe_down_u4(device half *h_in [[buffer(0)]],
                                 uint tid [[thread_index_in_threadgroup]]) {
     (void)h_sum;
     threadgroup half W_tg[2][64 * 64];
-    prefill_moe_down_u4_impl<false>(h_in, table, tiles, out, p, W_tg, tgid, tid);
+    prefill_moe_down_impl<0>(h_in, table, tiles, out, p, W_tg, tgid, tid);
 }
 
 kernel void prefill_moe_down_u4_g32(device half *h_in [[buffer(0)]],
@@ -1257,7 +1298,20 @@ kernel void prefill_moe_down_u4_g32(device half *h_in [[buffer(0)]],
                                     uint tid [[thread_index_in_threadgroup]]) {
     (void)h_sum;
     threadgroup half W_tg[2][64 * 64];
-    prefill_moe_down_u4_impl<true>(h_in, table, tiles, out, p, W_tg, tgid, tid);
+    prefill_moe_down_impl<1>(h_in, table, tiles, out, p, W_tg, tgid, tid);
+}
+
+kernel void prefill_moe_down_u5(device half *h_in [[buffer(0)]],
+                                device const float *h_sum [[buffer(1)]],
+                                device const ResidentPlane *table [[buffer(2)]],
+                                device const PrefillMoeTile *tiles [[buffer(3)]],
+                                device float *out [[buffer(4)]],
+                                constant PrefillMoeParams &p [[buffer(5)]],
+                                uint2 tgid [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    (void)h_sum;
+    threadgroup half W_tg[2][64 * 64];
+    prefill_moe_down_impl<2>(h_in, table, tiles, out, p, W_tg, tgid, tid);
 }
 
 // Hardware Metal 4.1 Double-Buffered Hybrid TG-Dequant + FP16 NAX fused shared-expert gate+up+SiLU!

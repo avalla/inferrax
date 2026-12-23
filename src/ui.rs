@@ -730,6 +730,18 @@ pub fn render_hbar_chart(
 // ============================================================================
 
 /// Cyberpunk neon-gradient header banner for help, serve, chat, and inspect.
+fn metal_version_badge() -> &'static str {
+    unsafe extern "C" {
+        fn emlx_metal_runtime_version() -> u32;
+    }
+    // SAFETY: pure C function querying macOS Metal availability and env cap.
+    match unsafe { emlx_metal_runtime_version() } {
+        410 => "METAL 4.1",
+        400 => "METAL 4.0",
+        _ => "METAL 3",
+    }
+}
+
 pub fn banner(st: Style) -> String {
     let mut out = String::new();
     let logo = [
@@ -745,7 +757,7 @@ pub fn banner(st: Style) -> String {
             out.push_str("   ");
             out.push_str(&st.badge_magenta(&format!("v{VERSION}")));
             out.push(' ');
-            out.push_str(&st.badge_cyan("METAL 4.1"));
+            out.push_str(&st.badge_cyan(metal_version_badge()));
             out.push(' ');
             out.push_str(&st.badge_indigo("NEURAL DECK"));
         } else if i == 1 {
@@ -1157,7 +1169,7 @@ impl DashboardState {
             st.cyan_bold("INFERRAX"),
             st.magenta_bold(&format!("v{VERSION}")),
             st.border("//"),
-            st.badge_cyan("METAL 4.1"),
+            st.badge_cyan(metal_version_badge()),
         );
         let live_speed_badge = if cur_tps >= 1.0 {
             st.badge_magenta(&format!("⚡ {cur_tps:.1} tok/s"))

@@ -552,6 +552,9 @@ impl Qwen4 {
         let mut fused_hidden: Vec<Option<Vec<Vec<f32>>>> = vec![None; rows.len()];
         let mut fused_greedy: Vec<Option<Vec<u32>>> = vec![None; rows.len()];
         for i in 0..count {
+            if crate::interrupted() {
+                return rows.iter().map(|_| Err("interrupted".into())).collect();
+            }
             if next.iter().all(|&n| n > i) { continue; }
             let mut handled: Vec<_> = next.iter().map(|&n| n > i).collect();
             let eps = rows[0].0.eps;

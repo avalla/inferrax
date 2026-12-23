@@ -2883,7 +2883,7 @@ typedef struct {
 
 static EmlxM5PrefillArena *m5_prefill_ensure_psos(EmlxLinear *linear, EmlxM5State *m5,
                                                   char *error, size_t capacity) {
-    if (!linear || !linear->has_metal41 || !m5) return nil;
+    if (!linear || !linear->has_metal40 || !m5) return nil;
     EmlxM5PrefillArena *a = (EmlxM5PrefillArena *)m5->prefill;
     if (!a) {
         a = [EmlxM5PrefillArena new];
@@ -3129,7 +3129,7 @@ static bool m5_pf_bf16(id<MTLComputeCommandEncoder> enc, EmlxM5PrefillArena *a,
 bool emlx_m5_prefill_supported(void *handle) {
     @autoreleasepool {
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
-        if (!linear || !linear->has_metal41) return false;
+        if (!linear || !linear->has_metal40) return false;
         char err[256] = {0};
         EmlxM5State *m5 = m5_ensure_pipelines(linear, err, sizeof(err));
         if (!m5) return false;

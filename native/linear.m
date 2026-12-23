@@ -119,6 +119,7 @@ static void report(char *error, size_t capacity, NSString *message) {
     id prefill_arena;
     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *quant_psos;
     uint32_t act_quant; // 0=Off, 1=Auto, 2=Int8, 3=Fp8, 4=MxFp4
+    bool has_metal40;
     bool has_metal41;
     EmlxPrivPool *priv_pool;
     id<MTLComputePipelineState> pipelines[PipelineCount];
@@ -178,6 +179,29 @@ static inline void staging_barrier(EmlxLinear *linear, id<MTLComputeCommandEncod
     [encoder memoryBarrierWithResources:&res count:1];
 }
 
+static inline int emlx_requested_metal_cap(void) {
+    const char *env = getenv("EMLX_METAL_VERSION");
+    if (!env || !env[0]) return 410;
+    if (env[0] == '3') return 320;
+    if (strcmp(env, "4.0") == 0 || strcmp(env, "400") == 0) return 400;
+    return 410;
+}
+
+uint32_t emlx_metal_runtime_version(void) {
+    int cap = emlx_requested_metal_cap();
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+    if (cap >= 410) {
+        if (@available(macOS 27.0, *)) return 410u;
+    }
+#endif
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (cap >= 400) {
+        if (@available(macOS 26.0, *)) return 400u;
+    }
+#endif
+    return 320u;
+}
+
 void *emlx_linear_create(const char *shader_source, char *error, size_t capacity) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -189,6 +213,7 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
         linear->queue = [device newCommandQueue];
         linear->quant_psos = [NSMutableDictionary dictionary];
         linear->act_quant = 1u; // Auto
+        linear->has_metal40 = false;
         linear->has_metal41 = false;
         linear->priv_pool = [EmlxPrivPool new];
         linear->priv_pool->bufs = [NSMutableArray array];
@@ -203,21 +228,28 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
 #else
         options.fastMathEnabled = NO;
 #endif
+        int metal_cap = emlx_requested_metal_cap();
         NSError *issue = nil;
         id<MTLLibrary> library = nil;
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
-        if (@available(macOS 27.0, *)) {
-            options.languageVersion = MTLLanguageVersion4_1;
-            library = [device newLibraryWithSource:source options:options error:&issue];
-            if (library) linear->has_metal41 = true;
+        if (metal_cap >= 410) {
+            if (@available(macOS 27.0, *)) {
+                options.languageVersion = MTLLanguageVersion4_1;
+                library = [device newLibraryWithSource:source options:options error:&issue];
+                if (library) {
+                    linear->has_metal41 = true;
+                    linear->has_metal40 = true;
+                }
+            }
         }
 #endif
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-        if (!library) {
+        if (!library && metal_cap >= 400) {
             if (@available(macOS 26.0, *)) {
                 options.languageVersion = MTLLanguageVersion4_0;
                 issue = nil;
                 library = [device newLibraryWithSource:source options:options error:&issue];
+                if (library) linear->has_metal40 = true;
             }
         }
 #endif
@@ -356,25 +388,27 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
             }
             linear->pipelines[i] = pipeline;
         }
-        // Optional Metal 4/4.1 Hardware uint4b_format NAX Dual-Half FP22 pipelines.
+        // Optional Metal 4.0/4.1 Fast-Math MPP Tensor & NAX pipelines.
         {
             id<MTLLibrary> naxLib = library;
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-            if (@available(macOS 26.0, *)) {
-                MTLCompileOptions *naxOpts = [MTLCompileOptions new];
-                if (naxOpts) {
+            if (linear->has_metal40) {
+                if (@available(macOS 26.0, *)) {
+                    MTLCompileOptions *naxOpts = [MTLCompileOptions new];
+                    if (naxOpts) {
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
-                    if (linear->has_metal41) {
-                        if (@available(macOS 27.0, *)) naxOpts.languageVersion = MTLLanguageVersion4_1;
-                    } else
+                        if (linear->has_metal41) {
+                            if (@available(macOS 27.0, *)) naxOpts.languageVersion = MTLLanguageVersion4_1;
+                        } else
 #endif
-                    {
-                        naxOpts.languageVersion = MTLLanguageVersion4_0;
+                        {
+                            naxOpts.languageVersion = MTLLanguageVersion4_0;
+                        }
+                        naxOpts.mathMode = MTLMathModeFast;
+                        NSError *naxErr = nil;
+                        id<MTLLibrary> fastLib = [device newLibraryWithSource:source options:naxOpts error:&naxErr];
+                        if (fastLib) naxLib = fastLib;
                     }
-                    naxOpts.mathMode = MTLMathModeFast;
-                    NSError *naxErr = nil;
-                    id<MTLLibrary> fastLib = [device newLibraryWithSource:source options:naxOpts error:&naxErr];
-                    if (fastLib) naxLib = fastLib;
                 }
             }
 #endif

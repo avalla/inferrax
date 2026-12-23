@@ -69,7 +69,7 @@ static bool build_shared_gate4(EmlxLinear *linear, const Projection *job, const 
         if (linear->queue.device.argumentBuffersSupport != MTLArgumentBuffersTier2) return false;
     } else { return false; }
     Layout l = job->layout;
-    if (job->rows != 1 || l.cols != width || l.cols % 256 != 0 ||
+    if (job->rows != 1 || l.quant_fmt != 0u || l.cols != width || l.cols % 256 != 0 ||
         l.bits != 4 || l.group != 64 || l.format != 2 || l.silu_scale != 0.0f) return false;
     id<MTLBuffer> wb = (__bridge id<MTLBuffer>)job->packed;
     uint64_t base = wb.gpuAddress;

@@ -112,14 +112,24 @@ typedef struct {
 @end
 
 static inline void dflash_f32_to_f16(_Float16 *dst, const float *src, size_t n) {
+    // Clamp to FP16 finite range so large target hidden outliers never become +-Inf -> NaN.
+    const float32x4_t vmin = vdupq_n_f32(-65504.0f);
+    const float32x4_t vmax = vdupq_n_f32(65504.0f);
     size_t i = 0;
     float16_t *d16 = (float16_t *)dst;
     for (; i + 8 <= n; i += 8) {
-        float16x4_t lo = vcvt_f16_f32(vld1q_f32(src + i));
-        float16x4_t hi = vcvt_f16_f32(vld1q_f32(src + i + 4));
+        float32x4_t a = vminq_f32(vmaxq_f32(vld1q_f32(src + i), vmin), vmax);
+        float32x4_t b = vminq_f32(vmaxq_f32(vld1q_f32(src + i + 4), vmin), vmax);
+        float16x4_t lo = vcvt_f16_f32(a);
+        float16x4_t hi = vcvt_f16_f32(b);
         vst1q_f16(d16 + i, vcombine_f16(lo, hi));
     }
-    for (; i < n; ++i) dst[i] = (_Float16)src[i];
+    for (; i < n; ++i) {
+        float v = src[i];
+        if (v > 65504.0f) v = 65504.0f;
+        else if (v < -65504.0f) v = -65504.0f;
+        dst[i] = (_Float16)v;
+    }
 }
 
 typedef struct {
@@ -513,7 +523,7 @@ static void encode_dflash_head(EmlxLinear *linear, id<MTLComputeCommandEncoder> 
                                id<MTLBuffer> x_h_buf, size_t x_h_off,
                                size_t count, size_t drafts) {
     Layout s = lm_head->layout;
-    bool packed4 = slice.direct && drafts >= 1 && drafts <= 8 &&
+    bool packed4 = slice.direct && drafts >= 1 && drafts <= 8 && s.quant_fmt == 0u &&
         s.bits == 4 && s.format == 2 && s.group == 64 && s.cols % 256 == 0 &&
         count >= 1024 && count % 2 == 0;
     if (packed4 && drafts >= 3 && linear->u4_nax_half_128 && s.cols >= 2048) {
@@ -1159,8 +1169,8 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
         if (gpu_head) {
             uint32_t vocab = (uint32_t)lm_head->rows;
             uint32_t tail_rows = (head_tail_start < vocab) ? (vocab - head_tail_start) : 0;
-            bool subrange = head_prefix > 0 && tail_rows > 0 && head_prefix < head_tail_start &&
-                (head_prefix + tail_rows + 256 <= vocab);
+            bool subrange = lm_head->layout.quant_fmt == 0u && head_prefix > 0 && tail_rows > 0 &&
+                head_prefix < head_tail_start && (head_prefix + tail_rows + 256 <= vocab);
             size_t tail_result_off = head_slice.result;
             uint32_t tiles;
             if (subrange) {

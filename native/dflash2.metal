@@ -1218,7 +1218,7 @@ kernel void dflash_rms_norm(device const float *x [[buffer(0)]],
     float inv = partials[0];
     if (s.out_f16) {
         device half *yr_h = reinterpret_cast<device half *>(y_raw) + ulong(row) * s.dim;
-        for (uint i = tid; i < s.dim; i += size) yr_h[i] = half(xr[i] * inv * dflash_bf16(w[i]));
+        for (uint i = tid; i < s.dim; i += size) yr_h[i] = half(clamp(xr[i] * inv * dflash_bf16(w[i]), -65504.0f, 65504.0f));
     } else {
         device float *yr = reinterpret_cast<device float *>(y_raw) + ulong(row) * s.dim;
         for (uint i = tid; i < s.dim; i += size) yr[i] = xr[i] * inv * dflash_bf16(w[i]);
@@ -1258,7 +1258,7 @@ kernel void dflash_conv(device const float *x [[buffer(0)]],
         }
         if (s.out_f16) {
             device half4 *dh4 = reinterpret_cast<device half4 *>(dst_raw);
-            dh4[e] = half4(acc);
+            dh4[e] = half4(clamp(acc, float4(-65504.0f), float4(65504.0f)));
         } else {
             device float4 *d4 = reinterpret_cast<device float4 *>(dst_raw);
             d4[e] = s.add_residual ? (d4[e] + acc) : acc;
@@ -1281,7 +1281,7 @@ kernel void dflash_conv(device const float *x [[buffer(0)]],
         }
     }
     if (s.out_f16) {
-        reinterpret_cast<device half *>(dst_raw)[e] = half(acc);
+        reinterpret_cast<device half *>(dst_raw)[e] = half(clamp(acc, -65504.0f, 65504.0f));
     } else {
         device float *dst = reinterpret_cast<device float *>(dst_raw);
         dst[e] = s.add_residual ? (dst[e] + acc) : acc;
@@ -1382,7 +1382,7 @@ kernel void dflash_conv_res_norm(device const float *branch [[buffer(0)]],
     for (uint c = tid; c < s.hidden; c += size) {
         float res = h[row_off + c] * inv * dflash_bf16(norm_w[c]);
         yr[c] = res;
-        if (s.write_half) yr_h[c] = half(res);
+        if (s.write_half) yr_h[c] = half(clamp(res, -65504.0f, 65504.0f));
     }
 }
 

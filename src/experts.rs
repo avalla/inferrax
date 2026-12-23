@@ -215,6 +215,9 @@ impl ExpertCache {
                 ));
             }
         }
+        if self.slabs.len().saturating_mul(self.slab_bytes) >= self.budget.saturating_add(2 * self.slab_bytes) {
+            return None;
+        }
         let slab = gpu.alloc_slab(self.slab_bytes)?;
         let slab_id = self.slabs.len();
         self.slab_handles.push(slab.handle_ptr());

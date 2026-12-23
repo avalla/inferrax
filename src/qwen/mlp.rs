@@ -202,7 +202,8 @@ impl Mlp {
 
     /// Metadata needed by the batched GPU-resident prefill MoE path.
     /// `flags`: bit 0 = routed 4-bit g32 BF16 (else 4-bit g64 BF16);
-    ///          bit 1 = shared 8-bit g64 BF16 (else 4-bit g64 BF16).
+    ///          bit 1 = shared 8-bit g64 BF16 (including promoted g128, else 4-bit g64 BF16);
+    ///          bit 2 = routed down_proj 5-bit g64 BF16 (e.g. Unsloth mixed-bit Qwen4).
     pub(crate) fn prefill_meta(&self, c: &Checkpoint, width: usize)
         -> Option<(&[String; 3], &[String; 3], usize, usize, usize, bool, u32)>
     {
@@ -217,6 +218,7 @@ impl Mlp {
             return None;
         }
         let mut routed_g32 = None;
+        let mut routed_down_q5 = false;
         let mut shared_q8 = None;
         for j in 0..3 {
             let sh = c.projection_matrix(&shared_names[j], None).ok()?;
@@ -227,14 +229,20 @@ impl Mlp {
             if (sh.width, sh.rows) != dims || (st.width, st.rows) != dims {
                 return None;
             }
+            let packed = sh.packed?;
             let is_sh_q8 = match (qsh.bits, qsh.group, qsh.dtype) {
                 (4, 64, safetensors::Dtype::BF16) => false,
                 (8, 64, safetensors::Dtype::BF16) => true,
+                (8, 128, safetensors::Dtype::BF16) if packed.expanded_g64 => true,
                 _ => return None,
             };
-            let is_st_g32 = match (qst.bits, qst.group, qst.dtype) {
-                (4, 64, safetensors::Dtype::BF16) => false,
-                (4, 32, safetensors::Dtype::BF16) => true,
+            let is_st_g32 = match (qst.bits, qst.group, qst.dtype, j) {
+                (4, 64, safetensors::Dtype::BF16, _) => false,
+                (4, 32, safetensors::Dtype::BF16, _) => true,
+                (5, 64, safetensors::Dtype::BF16, 2) => {
+                    routed_down_q5 = true;
+                    false
+                }
                 _ => return None,
             };
             if *shared_q8.get_or_insert(is_sh_q8) != is_sh_q8
@@ -242,10 +250,10 @@ impl Mlp {
             {
                 return None;
             }
-            sh.packed?;
         }
         let flags = u32::from(routed_g32.unwrap_or(false))
-            | (u32::from(shared_q8.unwrap_or(false)) << 1);
+            | (u32::from(shared_q8.unwrap_or(false)) << 1)
+            | (u32::from(routed_down_q5) << 2);
         Some((switch_names, shared_names, hidden, routing.experts, routing.top_k, routing.normalize, flags))
     }
 
@@ -273,6 +281,7 @@ impl Mlp {
                 let mut addrs = [0u64; 3];
                 let mut handles = [std::ptr::null_mut(); 3];
                 let mut routed_g32 = None;
+                let mut routed_down_q5 = false;
                 let mut shared_q8 = None;
                 for j in 0..3 {
                     let shared = c.projection_matrix(&shared_names[j], None).ok()?;
@@ -283,14 +292,21 @@ impl Mlp {
                     if (shared.width, shared.rows) != dims || (stacked.width, stacked.rows) != dims {
                         return None;
                     }
+                    let packed = shared.packed?;
+                    if packed.gpu_addr == 0 { return None; }
                     let is_sh_q8 = match (qsh.bits, qsh.group, qsh.dtype) {
                         (4, 64, safetensors::Dtype::BF16) => false,
                         (8, 64, safetensors::Dtype::BF16) => true,
+                        (8, 128, safetensors::Dtype::BF16) if packed.expanded_g64 => true,
                         _ => return None,
                     };
-                    let is_st_g32 = match (qst.bits, qst.group, qst.dtype) {
-                        (4, 64, safetensors::Dtype::BF16) => false,
-                        (4, 32, safetensors::Dtype::BF16) => true,
+                    let is_st_g32 = match (qst.bits, qst.group, qst.dtype, j) {
+                        (4, 64, safetensors::Dtype::BF16, _) => false,
+                        (4, 32, safetensors::Dtype::BF16, _) => true,
+                        (5, 64, safetensors::Dtype::BF16, 2) => {
+                            routed_down_q5 = true;
+                            false
+                        }
                         _ => return None,
                     };
                     if *shared_q8.get_or_insert(is_sh_q8) != is_sh_q8
@@ -298,23 +314,27 @@ impl Mlp {
                     {
                         return None;
                     }
-                    let packed = shared.packed?;
-                    if packed.gpu_addr == 0 { return None; }
                     addrs[j] = packed.gpu_addr;
                     handles[j] = packed.handle.as_ptr();
                 }
                 let flags = u32::from(routed_g32.unwrap_or(false))
-                    | (u32::from(shared_q8.unwrap_or(false)) << 1);
+                    | (u32::from(shared_q8.unwrap_or(false)) << 1)
+                    | (u32::from(routed_down_q5) << 2);
                 let _ = shared_meta.set(SharedMeta { hidden, flags, addrs, handles });
                 shared_meta.get()?
             }
         };
         let hidden = meta.hidden;
         let flags = meta.flags;
-        let expected_bytes = if (flags & 1) != 0 {
+        let expected_gu = if (flags & 1) != 0 {
             (width * hidden / 8 * 5) as u32
         } else {
             (width * hidden / 16 * 9) as u32
+        };
+        let expected_dn = if (flags & 4) != 0 {
+            (width * hidden / 16 * 11) as u32
+        } else {
+            expected_gu
         };
         if cache.uses_slabs() {
             let cid = cache.id();
@@ -354,7 +374,7 @@ impl Mlp {
                     let (u, ul) = tu[id];
                     let (d, dl) = td[id];
                     if g != 0 && u != 0 && d != 0
-                        && gl == expected_bytes && ul == expected_bytes && dl == expected_bytes
+                        && gl == expected_gu && ul == expected_gu && dl == expected_dn
                     {
                         addrs[id] = [g, u, d];
                         complete += 1;
@@ -405,8 +425,9 @@ impl Mlp {
         let mut addrs = vec![[0u64; 3]; experts + 1];
         let mut planes = vec![[None; 3]; experts];
         for (j, name) in switch_names.iter().enumerate() {
+            let expected = if j == 2 { expected_dn } else { expected_gu } as usize;
             for (id, buffer) in cache.ready(name) {
-                if id < experts && buffer.gpu_addr != 0 && buffer.bytes == expected_bytes as usize {
+                if id < experts && buffer.gpu_addr != 0 && buffer.bytes == expected {
                     planes[id][j] = Some(buffer);
                 }
             }

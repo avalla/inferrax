@@ -1243,3 +1243,410 @@ fn qwen4_nonfinite_row_isolated_at_every_batch_position() {
         assert_sequence(&drain(&mut s), &bad_id, &expected[1]);
     }
 }
+
+#[test]
+fn qwen4_resident_moe_oq4e_8bit_g128_and_unsloth_5bit_down_match_host_oracle() {
+    #[derive(Clone, Copy)]
+    enum Variant { Oq4eG128Shared, Unsloth5BitDown }
+
+    for variant in [Variant::Oq4eG128Shared, Variant::Unsloth5BitDown] {
+        let f = Fixture::build(false, true);
+        let mut cfg: Value = serde_json::from_slice(&fs::read(f.0.join("config.json")).unwrap()).unwrap();
+        let t = &mut cfg["text_config"];
+        t["hidden_size"] = json!(256);
+        t["num_experts"] = json!(4);
+        t["num_experts_per_tok"] = json!(2);
+        t["num_hidden_layers"] = json!(2);
+        t["layer_types"] = json!(["indexed_attention", "linear_attention"]);
+        t["linear_num_key_heads"] = json!(1);
+        t["linear_num_value_heads"] = json!(1);
+        t["linear_key_head_dim"] = json!(2);
+        t["linear_value_head_dim"] = json!(2);
+        t["linear_conv_kernel_dim"] = json!(2);
+
+        let mut qcfg = serde_json::Map::new();
+        qcfg.insert("bits".into(), json!(4));
+        qcfg.insert("group_size".into(), json!(64));
+        qcfg.insert("mode".into(), json!("affine"));
+        match variant {
+            Variant::Oq4eG128Shared => {
+                for l in 0..2 {
+                    for p in ["gate", "up", "down"] {
+                        qcfg.insert(
+                            format!("language_model.model.layers.{l}.mlp.shared_expert.{p}_proj"),
+                            json!({"bits": 8, "group_size": 128, "mode": "affine"}),
+                        );
+                    }
+                }
+                qcfg.insert(
+                    "language_model.lm_head".into(),
+                    json!({"bits": 6, "group_size": 64, "mode": "affine"}),
+                );
+            }
+            Variant::Unsloth5BitDown => {
+                // Deliberately omit `language_model.` prefix just like Unsloth checkpoints.
+                for l in 0..2 {
+                    for p in ["gate", "up", "down"] {
+                        qcfg.insert(
+                            format!("model.layers.{l}.mlp.shared_expert.{p}_proj"),
+                            json!({"bits": 8, "group_size": 64, "mode": "affine"}),
+                        );
+                    }
+                    qcfg.insert(
+                        format!("model.layers.{l}.mlp.switch_mlp.down_proj"),
+                        json!({"bits": 5, "group_size": 64, "mode": "affine"}),
+                    );
+                }
+            }
+        }
+        cfg["quantization"] = Value::Object(qcfg);
+        fs::write(f.0.join("config.json"), cfg.to_string()).unwrap();
+
+        let mut s = Shard::default();
+        let row: Vec<f32> = (0..256).map(|i| (i % 7 + 1) as f32 * 0.2).collect();
+        let opposite: Vec<f32> = row.iter().map(|x| -x).collect();
+        let weights = [row.clone(), opposite.clone(), vec![0.1; 256], vec![0.05; 256]].concat();
+        s.floats("model.embed_tokens.weight", &[4, 256], &weights);
+        match variant {
+            Variant::Oq4eG128Shared => {
+                // 6-bit group-64 BF16 lm_head: [4, 48] U32 weights, [4, 4] BF16 scales/biases.
+                let codes: Vec<u8> = (0..4 * 48 * 4).map(|i| (i * 19 + 7) as u8).collect();
+                let scales = 0x3b80_u16.to_le_bytes().repeat(16);
+                let biases = 0xbcc0_u16.to_le_bytes().repeat(16);
+                s.add("lm_head.weight", "U32", &[4, 48], &codes);
+                s.add("lm_head.scales", "BF16", &[4, 4], &scales);
+                s.add("lm_head.biases", "BF16", &[4, 4], &biases);
+            }
+            Variant::Unsloth5BitDown => {
+                s.floats("lm_head.weight", &[4, 256], &weights);
+            }
+        }
+        let layer = "model.layers.0";
+        for base in [
+            "model.layers.0.attn_hyper_connection",
+            "model.layers.0.mlp_hyper_connection",
+            "model.hyper_connection_mixer",
+        ] {
+            s.floats(&format!("{base}.hc_norm.weight"), &[1024], &[0.0; 1024]);
+            s.floats(&format!("{base}.input_mix_weight_down.weight"), &[2, 1024], &[0.0; 2048]);
+            s.floats(&format!("{base}.input_mix_weight_up.weight"), &[1024, 2], &[0.0; 2048]);
+            if base != "model.hyper_connection_mixer" {
+                s.floats(&format!("{base}.block_inject_weight.weight"), &[4, 1024], &[0.0002; 4096]);
+            }
+        }
+        for name in ["q", "k"] {
+            s.floats(&format!("{layer}.self_attn.{name}_norm.weight"), &[2], &[0.0; 2]);
+        }
+        for (name, rows, cols) in [("q", 4, 256), ("k", 2, 256), ("v", 2, 256), ("o", 256, 2)] {
+            s.floats(&format!("{layer}.self_attn.{name}_proj.weight"), &[rows, cols], &vec![0.01; rows * cols]);
+        }
+        let b = "model.layers.1.linear_attn";
+        s.floats(&format!("{b}.conv1d.weight"), &[6, 2, 1], &[0.3, 0.5].repeat(6));
+        s.floats(&format!("{b}.norm.weight"), &[2], &[1.0, 1.0]);
+        s.floats(&format!("{b}.dt_bias"), &[1], &[0.0]);
+        s.floats(&format!("{b}.A_log"), &[1], &[0.0]);
+        for (p, r, k) in [
+            ("in_proj_qkv", 6, 256),
+            ("in_proj_z", 2, 256),
+            ("in_proj_b", 1, 256),
+            ("in_proj_a", 1, 256),
+            ("out_proj", 256, 2),
+        ] {
+            let values: Vec<_> = (0..r * k).map(|i| (i % 5 + 1) as f32 * 0.002).collect();
+            s.floats(&format!("{b}.{p}.weight"), &[r, k], &values);
+        }
+        let gates = [vec![0.02; 256], vec![-0.02; 256], vec![0.005; 256], vec![-0.005; 256]].concat();
+        s.floats(&format!("{layer}.mlp.gate.weight"), &[4, 256], &gates);
+        s.floats(&format!("{layer}.mlp.shared_expert_gate.weight"), &[1, 256], &[0.002; 256]);
+
+        // Shared expert weights
+        for (pi, name) in ["gate", "up", "down"].into_iter().enumerate() {
+            let base = format!("{layer}.mlp.shared_expert.{name}_proj");
+            let codes: Vec<u8> = (0..256 * 256).map(|i| (i * 17 + i / 31 + pi * 29) as u8).collect();
+            s.add(&format!("{base}.weight"), "U32", &[256, 64], &codes);
+            match variant {
+                Variant::Oq4eG128Shared => {
+                    let scales: Vec<u8> = (0..256 * 2)
+                        .flat_map(|g| ((0x3a80u16 + (g % 7) as u16 * 8) as u16).to_le_bytes())
+                        .collect();
+                    let biases: Vec<u8> = (0..256 * 2)
+                        .flat_map(|g| ((0xbc40u16 + (g % 5) as u16 * 8) as u16).to_le_bytes())
+                        .collect();
+                    s.add(&format!("{base}.scales"), "BF16", &[256, 2], &scales);
+                    s.add(&format!("{base}.biases"), "BF16", &[256, 2], &biases);
+                }
+                Variant::Unsloth5BitDown => {
+                    let scales: Vec<u8> = (0..256 * 4)
+                        .flat_map(|g| ((0x3a80u16 + (g % 7) as u16 * 8) as u16).to_le_bytes())
+                        .collect();
+                    let biases: Vec<u8> = (0..256 * 4)
+                        .flat_map(|g| ((0xbc40u16 + (g % 5) as u16 * 8) as u16).to_le_bytes())
+                        .collect();
+                    s.add(&format!("{base}.scales"), "BF16", &[256, 4], &scales);
+                    s.add(&format!("{base}.biases"), "BF16", &[256, 4], &biases);
+                }
+            }
+        }
+        // Routed experts
+        for (pi, name) in ["gate", "up", "down"].into_iter().enumerate() {
+            let base = format!("{layer}.mlp.switch_mlp.{name}_proj");
+            let is_q5 = matches!(variant, Variant::Unsloth5BitDown) && name == "down";
+            if is_q5 {
+                // 5-bit g64: 256 cols -> 40 U32 words/row (160 bytes/row).
+                let codes: Vec<u8> = (0..4 * 256 * 160).map(|i| (i * 23 + i / 19 + 53) as u8).collect();
+                let scales: Vec<u8> = (0..4 * 256 * 4)
+                    .flat_map(|g| ((0x3b00u16 + (g % 9) as u16 * 8) as u16).to_le_bytes())
+                    .collect();
+                let biases: Vec<u8> = (0..4 * 256 * 4)
+                    .flat_map(|g| ((0xbc80u16 + (g % 7) as u16 * 8) as u16).to_le_bytes())
+                    .collect();
+                s.add(&format!("{base}.weight"), "U32", &[4, 256, 40], &codes);
+                s.add(&format!("{base}.scales"), "BF16", &[4, 256, 4], &scales);
+                s.add(&format!("{base}.biases"), "BF16", &[4, 256, 4], &biases);
+            } else {
+                let codes: Vec<u8> = (0..4 * 32768).map(|i| (i * 13 + i / 27 + pi * 41) as u8).collect();
+                let scales = 0x3b80_u16.to_le_bytes().repeat(4 * 1024);
+                let biases = 0xbcc0_u16.to_le_bytes().repeat(4 * 1024);
+                s.add(&format!("{base}.weight"), "U32", &[4, 256, 32], &codes);
+                s.add(&format!("{base}.scales"), "BF16", &[4, 256, 4], &scales);
+                s.add(&format!("{base}.biases"), "BF16", &[4, 256, 4], &biases);
+            }
+        }
+        fs::write(f.0.join("model.safetensors"), s.bytes()).unwrap();
+
+        // 1) Uncached host fallback oracle (uses scalar affine_gemv for 8b/g128 and 5b/g64).
+        let cold = f.open();
+        let ref_a = reference(&cold, &[0, 0, 1], 4);
+        let ref_b = reference(&cold, &[1, 0], 4);
+
+        // 2) Warm Resident GPU MoE path (shared_cache + slabbed expert_cache).
+        let mut warm = f.open();
+        warm.set_shared_cache_bytes(64 << 20);
+        warm.set_expert_cache_bytes(64 << 20).unwrap();
+        // Warm up selected experts once, then run fresh requests and verify resident waits + parity.
+        let mut sched = Scheduler::new(&warm, 2, 16).unwrap();
+        sched.submit("warm_a", vec![0, 0, 1], 4).unwrap();
+        sched.submit("warm_b", vec![1, 0], 4).unwrap();
+        let evs = drain(&mut sched);
+        assert_sequence(&evs, "warm_a", &ref_a);
+        assert_sequence(&evs, "warm_b", &ref_b);
+
+        // Now all needed experts are resident in GPU slabs -> single-CB resident decode!
+        let before_waits = warm.metal_waits();
+        let mut sched2 = Scheduler::new(&warm, 2, 16).unwrap();
+        sched2.submit("a", vec![0, 0, 1], 4).unwrap();
+        sched2.submit("b", vec![1, 0], 4).unwrap();
+        let evs2 = drain(&mut sched2);
+        let warm_waits = warm.metal_waits() - before_waits;
+        assert_sequence(&evs2, "a", &ref_a);
+        assert_sequence(&evs2, "b", &ref_b);
+        // Without resident MoE, 2 layers x (attn + swiglu) x 6 ticks would exceed 24 waits.
+        assert!(
+            warm_waits <= 10,
+            "expected resident GPU MoE execution (<= 10 waits), got {warm_waits}"
+        );
+    }
+}
+
+#[test]
+fn qwen4_batched_prefill_oq4e_8bit_g128_and_unsloth_5bit_down_match_serial() {
+    #[derive(Clone, Copy)]
+    enum Variant { Oq4eG128Shared, Unsloth5BitDown }
+
+    let metal_3 = std::env::var("EMLX_METAL_VERSION").is_ok_and(|v| v.starts_with('3'));
+    for variant in [Variant::Oq4eG128Shared, Variant::Unsloth5BitDown] {
+        let f = Fixture::build(false, true);
+        let mut cfg: Value = serde_json::from_slice(&fs::read(f.0.join("config.json")).unwrap()).unwrap();
+        let t = &mut cfg["text_config"];
+        t["hidden_size"] = json!(2048);
+        t["num_attention_heads"] = json!(4);
+        t["num_key_value_heads"] = json!(2);
+        t["head_dim"] = json!(64);
+        t["num_experts"] = json!(256);
+        t["num_experts_per_tok"] = json!(2);
+        t["num_hidden_layers"] = json!(1);
+        t["indexer_budget"] = json!(128);
+        t["max_position_embeddings"] = json!(128);
+        t["layer_types"] = json!(["indexed_attention"]);
+        t["rope_parameters"] = json!({"rope_theta": 10000.0, "partial_rotary_factor": 1.0});
+
+        let mut qcfg = serde_json::Map::new();
+        qcfg.insert("bits".into(), json!(4));
+        qcfg.insert("group_size".into(), json!(64));
+        qcfg.insert("mode".into(), json!("affine"));
+        match variant {
+            Variant::Oq4eG128Shared => {
+                for p in ["gate", "up", "down"] {
+                    qcfg.insert(
+                        format!("language_model.model.layers.0.mlp.shared_expert.{p}_proj"),
+                        json!({"bits": 8, "group_size": 128, "mode": "affine"}),
+                    );
+                }
+            }
+            Variant::Unsloth5BitDown => {
+                for p in ["gate", "up", "down"] {
+                    qcfg.insert(
+                        format!("model.layers.0.mlp.shared_expert.{p}_proj"),
+                        json!({"bits": 8, "group_size": 64, "mode": "affine"}),
+                    );
+                }
+                qcfg.insert(
+                    "model.layers.0.mlp.switch_mlp.down_proj".into(),
+                    json!({"bits": 5, "group_size": 64, "mode": "affine"}),
+                );
+            }
+        }
+        cfg["quantization"] = Value::Object(qcfg);
+        fs::write(f.0.join("config.json"), cfg.to_string()).unwrap();
+
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        let mut add = |name: &str, dtype: &str, shape: &[usize], bytes: &[u8]| {
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            header.insert(
+                format!("language_model.{name}"),
+                json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
+            );
+        };
+        let add_f32 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), name: &str, shape: &[usize], vals: &[f32]| {
+            assert_eq!(shape.iter().product::<usize>(), vals.len(), "{name}");
+            let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+            add(name, "F32", shape, &bytes);
+        };
+
+        let mut emb = Vec::with_capacity(4 * 2048);
+        for tok in 0..4usize {
+            for c in 0..2048usize {
+                let sgn = if ((tok + c) % 3) == 0 { -1.0 } else { 1.0 };
+                emb.push(sgn * (((tok * 17 + c) % 11 + 1) as f32) * 0.04);
+            }
+        }
+        add_f32(&mut add, "model.embed_tokens.weight", &[4, 2048], &emb);
+        add_f32(&mut add, "lm_head.weight", &[4, 2048], &emb);
+
+        let layer = "model.layers.0";
+        for base in [
+            "model.layers.0.attn_hyper_connection",
+            "model.layers.0.mlp_hyper_connection",
+            "model.hyper_connection_mixer",
+        ] {
+            add_f32(&mut add, &format!("{base}.hc_norm.weight"), &[8192], &[0.0; 8192]);
+            let down: Vec<f32> = (0..64 * 8192).map(|i| (((i * 7) % 11) as f32 - 5.0) * 0.0002).collect();
+            let up: Vec<f32> = (0..8192 * 64).map(|i| (((i * 5) % 9) as f32 - 4.0) * 0.0005).collect();
+            add_f32(&mut add, &format!("{base}.input_mix_weight_down.weight"), &[64, 8192], &down);
+            add_f32(&mut add, &format!("{base}.input_mix_weight_up.weight"), &[8192, 64], &up);
+            if base != "model.hyper_connection_mixer" {
+                add_f32(&mut add, &format!("{base}.block_inject_weight.weight"), &[4, 8192], &[0.0003; 32768]);
+            }
+        }
+        for name in ["q", "k"] {
+            add_f32(&mut add, &format!("{layer}.self_attn.{name}_norm.weight"), &[64], &[0.0; 64]);
+        }
+        for (name, rows, cols) in [("q", 512, 2048), ("k", 128, 2048), ("v", 128, 2048), ("o", 2048, 256)] {
+            let vals: Vec<f32> = (0..rows * cols).map(|i| (((i * 13) % 17) as f32 - 8.0) * 0.001).collect();
+            add_f32(&mut add, &format!("{layer}.self_attn.{name}_proj.weight"), &[rows, cols], &vals);
+        }
+        // Router selects distinct experts across tokens.
+        let router: Vec<f32> = (0..256 * 2048)
+            .map(|i| {
+                let e = i / 2048;
+                let c = i % 2048;
+                ((((e * 31 + c * 7) % 19) as f32) - 9.0) * 0.002
+            })
+            .collect();
+        add_f32(&mut add, &format!("{layer}.mlp.gate.weight"), &[256, 2048], &router);
+        add_f32(&mut add, &format!("{layer}.mlp.shared_expert_gate.weight"), &[1, 2048], &[0.002; 2048]);
+
+        // Shared expert (width=2048, hidden=128): 8-bit/g128 on all 3 projections for oQ4e,
+        // 8-bit/g64 for Unsloth. hidden=128 also exercises the multi-K-tile double-buffer loop
+        // (k=0, 64) in prefill_moe_down_u5 / prefill_moe_down_u4!
+        let hidden = 128usize;
+        for (pi, (name, rows, cols)) in [("gate", hidden, 2048usize), ("up", hidden, 2048), ("down", 2048, hidden)].into_iter().enumerate() {
+            let base = format!("{layer}.mlp.shared_expert.{name}_proj");
+            let codes: Vec<u8> = (0..rows * cols).map(|i| (i * 17 + i / 29 + pi * 31) as u8).collect();
+            add(&format!("{base}.weight"), "U32", &[rows, cols / 4], &codes);
+            let groups = cols / if matches!(variant, Variant::Oq4eG128Shared) { 128 } else { 64 };
+            let scales: Vec<u8> = (0..rows * groups)
+                .flat_map(|g| ((0x3a00u16 + (g % 7) as u16 * 8) as u16).to_le_bytes())
+                .collect();
+            let biases: Vec<u8> = (0..rows * groups)
+                .flat_map(|g| ((0xbc00u16 + (g % 5) as u16 * 8) as u16).to_le_bytes())
+                .collect();
+            add(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
+            add(&format!("{base}.biases"), "BF16", &[rows, groups], &biases);
+        }
+
+        // Routed experts: 256 experts x (gate/up 4-bit g64, down 4-bit g64 or 5-bit g64).
+        for (pi, (name, rows, cols)) in [("gate", hidden, 2048usize), ("up", hidden, 2048), ("down", 2048, hidden)].into_iter().enumerate() {
+            let base = format!("{layer}.mlp.switch_mlp.{name}_proj");
+            let is_q5 = matches!(variant, Variant::Unsloth5BitDown) && name == "down";
+            let groups = cols / 64;
+            if is_q5 {
+                // 5-bit g64: 64 cols -> 10 U32 words/row (40 bytes/row).
+                let row_words = (cols / 32) * 5;
+                let row_bytes = row_words * 4;
+                let mut codes = vec![0u8; 256 * rows * row_bytes];
+                for e in 0..256usize {
+                    let seed = (e * 37 + 11) as u8;
+                    for (j, b) in codes[e * rows * row_bytes..(e + 1) * rows * row_bytes].iter_mut().enumerate() {
+                        *b = seed.wrapping_add((j * 13 + j / 17) as u8);
+                    }
+                }
+                let scales = 0x3a80_u16.to_le_bytes().repeat(256 * rows * groups);
+                let biases = 0xbc40_u16.to_le_bytes().repeat(256 * rows * groups);
+                add(&format!("{base}.weight"), "U32", &[256, rows, row_words], &codes);
+                add(&format!("{base}.scales"), "BF16", &[256, rows, groups], &scales);
+                add(&format!("{base}.biases"), "BF16", &[256, rows, groups], &biases);
+            } else {
+                let row_words = cols / 8;
+                let row_bytes = row_words * 4;
+                let mut codes = vec![0u8; 256 * rows * row_bytes];
+                for e in 0..256usize {
+                    let seed = (e * 29 + pi * 41 + 3) as u8;
+                    for (j, b) in codes[e * rows * row_bytes..(e + 1) * rows * row_bytes].iter_mut().enumerate() {
+                        *b = seed.wrapping_add((j * 11 + j / 23) as u8);
+                    }
+                }
+                let scales = 0x3a80_u16.to_le_bytes().repeat(256 * rows * groups);
+                let biases = 0xbc40_u16.to_le_bytes().repeat(256 * rows * groups);
+                add(&format!("{base}.weight"), "U32", &[256, rows, row_words], &codes);
+                add(&format!("{base}.scales"), "BF16", &[256, rows, groups], &scales);
+                add(&format!("{base}.biases"), "BF16", &[256, rows, groups], &biases);
+            }
+        }
+
+        let mut hdr = Value::Object(header).to_string();
+        while !hdr.len().is_multiple_of(8) { hdr.push(' '); }
+        let mut st_bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+        st_bytes.extend_from_slice(hdr.as_bytes());
+        st_bytes.extend_from_slice(&data);
+        fs::write(f.0.join("model.safetensors"), st_bytes).unwrap();
+
+        let prompt: Vec<u32> = (0..64).map(|i| ((i * 3 + i / 5) % 4) as u32).collect();
+
+        // 1) Serial single-token reference (cold cache -> never enters try_prefill).
+        let cold = f.open();
+        let ref_tokens = reference(&cold, &prompt, 3);
+
+        // 2) Batched prefill path via Scheduler (budget >= 64, warm shared + slabbed expert cache).
+        let mut warm = f.open();
+        warm.set_shared_cache_bytes(256 << 20);
+        warm.set_expert_cache_bytes(256 << 20).unwrap();
+        let before_waits = warm.metal_waits();
+        let mut sched = Scheduler::new(&warm, 1, 128).unwrap();
+        sched.submit("p", prompt.clone(), 3).unwrap();
+        let evs = drain(&mut sched);
+        let prefill_waits = warm.metal_waits() - before_waits;
+        assert_sequence(&evs, "p", &ref_tokens);
+
+        if !metal_3 {
+            // Metal 4.0 and 4.1 must take the layer-major batched prefill path (<= 20 waits for
+            // 64-token prompt + 2 decode steps, vs > 100 waits if prefill were skipped!).
+            assert!(
+                prefill_waits <= 25,
+                "expected layer-major batched prefill (<= 25 waits), got {prefill_waits}"
+            );
+        }
+    }
+}

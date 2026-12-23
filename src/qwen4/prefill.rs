@@ -261,6 +261,10 @@ impl Qwen4 {
 
             // 2. Layer-major loop across all 40 layers over this P-token outer slab!
             for i in 0..num_layers {
+                if crate::interrupted() {
+                    poison_all(&mut self.layers);
+                    return Err("interrupted".into());
+                }
                 let binding = &layer_bindings[i];
                 let (switch_names_owned, hidden, experts, top_k, normalize, moe_flags) = {
                     let (sw, _, h, e, k, n, fl) = self.layers[i]
@@ -410,12 +414,18 @@ impl Qwen4 {
                     .map(|e| e as u32)
                     .collect();
 
-                let expected_bytes = if (moe_flags & 1) != 0 {
+                let expected_gu = if (moe_flags & 1) != 0 {
                     (width * hidden / 8 * 5) as u32
                 } else {
                     (width * hidden / 16 * 9) as u32
                 };
-                let bytes_per_expert = 3usize * expected_bytes as usize;
+                let expected_dn = if (moe_flags & 4) != 0 {
+                    (width * hidden / 16 * 11) as u32
+                } else {
+                    expected_gu
+                };
+                let expected_bytes = [expected_gu, expected_gu, expected_dn];
+                let bytes_per_expert = 2usize * expected_gu as usize + expected_dn as usize;
                 let max_exp_per_group = ((cache_budget / 4) / bytes_per_expert).clamp(1, experts);
                 let num_groups = unique_experts.len().div_ceil(max_exp_per_group).max(1);
 
@@ -517,7 +527,8 @@ impl Qwen4 {
 
                     let flags = (if g_idx == 0 { 1u32 } else { 0u32 })
                         | (if g_idx + 1 == num_groups { 2u32 } else { 0u32 })
-                        | (if (moe_flags & 1) != 0 { 4u32 } else { 0u32 });
+                        | (if (moe_flags & 1) != 0 { 4u32 } else { 0u32 })
+                        | (if (moe_flags & 4) != 0 { 8u32 } else { 0u32 });
                     let moe_desc = PrefillMoeDesc {
                         width: width as u32,
                         hidden: hidden as u32,

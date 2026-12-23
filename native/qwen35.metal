@@ -602,7 +602,7 @@ kernel void q35_dense_k4(device const float *x [[buffer(0)]],
     else q35_dense_k4_run<1>(x, w, y, s, row, lane, sg, partials);
 }
 
-#if __METAL_VERSION__ >= 400
+#if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 // Double-buffered 64x64 2-bit group-128 affine tile loader into threadgroup half[64*64] (8 KB).
 // 128 threads (NSG=4): each thread loads 2 rows x 1 uint word (16 2-bit weights!) + 1 scale/bias!
 inline void q35_load_u2_g128_tile(device const uint *w_u2,

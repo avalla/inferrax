@@ -18,7 +18,9 @@ static inline bool emlx_mtl4_enabled(void) {
     static int enabled = -1;
     if (enabled < 0) {
         const char *env = getenv("EMLX_MTL4");
-        enabled = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+        const char *ver = getenv("EMLX_METAL_VERSION");
+        bool force3 = ver && (ver[0] == '3');
+        enabled = ((env && env[0] == '0' && env[1] == '\0') || force3) ? 0 : 1;
     }
     return enabled != 0;
 }

@@ -19,28 +19,36 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
 
-// Minimal async-signal-safe SIGINT flag so `inferrax serve` prints a clean
-// session summary and shuts down gracefully on Ctrl-C without external crates.
-static SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
+// Minimal async-signal-safe SIGINT handler so `inferrax serve` interrupts any
+// in-flight prefill and exits cleanly on first Ctrl-C, and forces immediate
+// POSIX `_exit(130)` on a second Ctrl-C so it can never hang.
+static SIGINT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 extern "C" fn handle_sigint(_sig: i32) {
-    SIGINT_RECEIVED.store(true, Ordering::Relaxed);
+    let n = SIGINT_COUNT.fetch_add(1, Ordering::Relaxed);
+    inferrax::request_interrupt();
+    if n >= 1 {
+        // SAFETY: `_exit` is async-signal-safe per POSIX.
+        unsafe { _exit(130); }
+    }
 }
 
 unsafe extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn _exit(status: i32) -> !;
 }
 
 fn install_sigint_bridge(shutdown: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     const SIGINT: i32 = 2;
-    SIGINT_RECEIVED.store(false, Ordering::Relaxed);
-    // SAFETY: `handle_sigint` only performs a lock-free relaxed atomic store.
+    SIGINT_COUNT.store(0, Ordering::Relaxed);
+    inferrax::clear_interrupt();
+    // SAFETY: `handle_sigint` only performs lock-free atomic ops and async-signal-safe `_exit`.
     unsafe {
         signal(SIGINT, handle_sigint);
     }
     thread::spawn(move || {
         while !shutdown.load(Ordering::Relaxed) {
-            if SIGINT_RECEIVED.load(Ordering::Relaxed) {
+            if SIGINT_COUNT.load(Ordering::Relaxed) > 0 {
                 shutdown.store(true, Ordering::Relaxed);
                 break;
             }

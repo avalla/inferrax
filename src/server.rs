@@ -106,14 +106,17 @@ pub fn default_expert_cache_bytes() -> usize {
         let gib = mem >> 30;
         if gib >= 60 {
             return 24576 << 20;
-        } else if gib >= 36 {
+        } else if gib >= 44 {
             return 16384 << 20;
+        } else if gib >= 30 {
+            // Stay safely below macOS's ~21 GiB wired GPU cap on 32-36 GiB Macs.
+            return 8192 << 20;
         } else {
-            let capped = ((mem as usize) * 2 / 5) & !((256 << 20) - 1);
-            return capped.clamp(2048 << 20, 12288 << 20);
+            let capped = ((mem as usize) / 4) & !((256 << 20) - 1);
+            return capped.clamp(2048 << 20, 6144 << 20);
         }
     }
-    12288 << 20
+    8192 << 20
 }
 
 impl ServerConfig {
@@ -1678,16 +1681,18 @@ impl Server {
                                 .and_then(|m| m.affine)
                                 .is_some_and(|q| q.bits > 4)
                         });
+                    let host_gib = total_memory_bytes() >> 30;
+                    let low_ram = host_gib > 0 && host_gib < 40;
                     let shared_budget = if model_type == "mistral_large5"
                         && cfg_for_thread.shared_cache_bytes == (2048 << 20)
                     {
-                        6144 << 20
+                        if low_ram { 4096 << 20 } else { 6144 << 20 }
                     } else if matches!(model_type.as_str(), "qwen3_5_text" | "qwen3_5")
                         && cfg_for_thread.shared_cache_bytes == (2048 << 20)
                     {
-                        10240 << 20
+                        if low_ram { 6144 << 20 } else { 10240 << 20 }
                     } else if qwen4_wide_shared {
-                        5120 << 20
+                        if low_ram { 3072 << 20 } else { 5120 << 20 }
                     } else {
                         cfg_for_thread.shared_cache_bytes
                     };
@@ -1948,7 +1953,9 @@ impl Server {
                                     error: Some(fatal.clone()),
                                 });
                             }
-                            eprintln!("inferrax-engine: fatal scheduler error: {fatal}");
+                            if !crate::interrupted() {
+                                eprintln!("inferrax-engine: fatal scheduler error: {fatal}");
+                            }
                             break;
                         }
                     }

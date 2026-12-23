@@ -283,6 +283,10 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
                     : (BM_i8 == 128u ? @"quant_nax_int8_i32_128x64" : @"quant_nax_int8_i32_64x64");
                 id<MTLComputePipelineState> p_mm = quant_get_pso(linear, mm_name, 0, false);
                 if (p_qa && p_mm) {
+                    if (enc.dispatchType != MTLDispatchTypeSerial) {
+                        id<MTLResource> wr = work_buf;
+                        [enc memoryBarrierWithResources:&wr count:1];
+                    }
                     QuantMatParams p = {inputs, rows, cols, x_f16, 0u, 1u, tensor_scale, 1.0f, 0u, 0.0f, 0u};
                     [enc setComputePipelineState:p_qa];
                     [enc setBuffer:x_buf offset:x_off atIndex:0];
@@ -319,6 +323,10 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
                 id<MTLComputePipelineState> p_mm = quant_get_pso(
                     linear, fmt == QuantFmtNvFp8 ? @"quant_nax_fp8_fp8_64x64" : @"quant_nax_mxfp8_mxfp8_64x64", 0, false);
                 if (p_qa && p_mm) {
+                    if (enc.dispatchType != MTLDispatchTypeSerial) {
+                        id<MTLResource> wr = work_buf;
+                        [enc memoryBarrierWithResources:&wr count:1];
+                    }
                     QuantMatParams p = {inputs, rows, cols, x_f16, 0u, 1u, tensor_scale, 1.0f, 0u, 0.0f, 0u};
                     [enc setComputePipelineState:p_qa];
                     [enc setBuffer:x_buf offset:x_off atIndex:0];
@@ -355,6 +363,10 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
                 id<MTLComputePipelineState> p_qa = quant_get_pso(linear, @"quant_act_mxfp4", 0, false);
                 id<MTLComputePipelineState> p_mm = quant_get_pso(linear, @"quant_nax_mxfp4_mxfp4_64x64", 0, false);
                 if (p_qa && p_mm) {
+                    if (enc.dispatchType != MTLDispatchTypeSerial) {
+                        id<MTLResource> wr = work_buf;
+                        [enc memoryBarrierWithResources:&wr count:1];
+                    }
                     QuantMatParams p = {inputs, rows, cols, x_f16, 0u, 1u, tensor_scale, 1.0f, 0u, 0.0f, 0u};
                     [enc setComputePipelineState:p_qa];
                     [enc setBuffer:x_buf offset:x_off atIndex:0];
@@ -395,6 +407,10 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
                 : @"quant_cast_f32_to_f16";
             id<MTLComputePipelineState> p_cast = quant_get_pso(linear, cast_name, 0, false);
             if (!p_cast) goto simt_fallback;
+            if (enc.dispatchType != MTLDispatchTypeSerial) {
+                id<MTLResource> wr = work_buf;
+                [enc memoryBarrierWithResources:&wr count:1];
+            }
             uint32_t count = inputs * cols;
             [enc setComputePipelineState:p_cast];
             [enc setBuffer:x_buf offset:x_off atIndex:0];
@@ -439,6 +455,10 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
         }
         id<MTLComputePipelineState> p_nax = kname ? quant_get_pso(linear, kname, 0, false) : nil;
         if (p_nax) {
+            if (splits > 1u && !need_cast && enc.dispatchType != MTLDispatchTypeSerial) {
+                id<MTLResource> wr = work_buf;
+                [enc memoryBarrierWithResources:&wr count:1];
+            }
             id<MTLBuffer> dst_buf = (splits > 1u) ? work_buf : y_buf;
             size_t dst_off = (splits > 1u) ? part_off : y_off;
             QuantMatParams p = {inputs, rows, cols, 1u, out_f16, splits, tensor_scale, 1.0f, 0u, 0.0f, 0u};
@@ -736,6 +756,10 @@ static bool encode_quant_swiglu(EmlxLinear *linear, id<MTLComputeCommandEncoder>
             id<MTLComputePipelineState> p_red = p_sk ? quant_get_pso(
                 linear, row_scaled ? @"quant_reduce_swiglu_row" : @"quant_reduce_swiglu", 0, false) : nil;
             if (p_sk && p_red) {
+                if (enc.dispatchType != MTLDispatchTypeSerial) {
+                    id<MTLResource> wr = work_buf;
+                    [enc memoryBarrierWithResources:&wr count:1];
+                }
                 QuantMatParams p = {inputs, rows, cols, 1u, out_f16, best_sp, ts_g, ts_u, 0u, 0.0f, 0u};
                 [enc setComputePipelineState:p_sk];
                 [enc setBuffer:x_buf offset:x_off atIndex:0];

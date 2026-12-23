@@ -1654,7 +1654,7 @@ kernel void resident_gate_up_flex(constant ResidentMoE &s [[buffer(0)]],
 
 template <uint N>
 inline void resident_down_flex_n(constant ResidentMoE &s, ResidentPlane plane,
-                                 bool use_q8, bool use_g32,
+                                 bool use_q8, bool use_g32, bool use_q5,
                                  device const float *x, device float *y,
                                  device atomic_uint *invalid,
                                  thread const uint (&slots)[N], uint row_pair, uint lane) {
@@ -1681,6 +1681,35 @@ inline void resident_down_flex_n(constant ResidentMoE &s, ResidentPlane plane,
             float sc1 = unpack_bf16_1(sc[ps + gi]), bi1 = unpack_bf16_1(bi[ps + gi]);
             float4 wa0 = fma(float4(a0), sc0, bi0), wb0 = fma(float4(b0), sc0, bi0);
             float4 wa1 = fma(float4(a1), sc1, bi1), wb1 = fma(float4(b1), sc1, bi1);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < N; ++i) {
+                float4 xa = x4[ulong(slots[i]) * cols4 + c4];
+                float4 xb = x4[ulong(slots[i]) * cols4 + c4 + 1u];
+                sum[i][0] += dot(wa0, xa) + dot(wb0, xb);
+                sum[i][1] += dot(wa1, xa) + dot(wb1, xb);
+            }
+        }
+    } else if (use_q5) {
+        uint lg = lane >> 3;
+        ulong ws = (ulong(s.hidden) >> 5) * 5ul;
+        ulong ps = s.hidden >> 6;
+        device const uint *words = plane.down + ulong(row) * ws;
+        device const ushort *sb = reinterpret_cast<device const ushort *>(plane.down + (elems / 32u) * 5u);
+        device const ushort *sc = sb + ulong(row) * ps, *bi = sb + (elems >> 6) + ulong(row) * ps;
+        for (uint col = 0; col < s.hidden; col += 256u) {
+            uint bit0 = (col + lane * 8u) * 5u;
+            uint wi = bit0 >> 5;
+            uint sh = bit0 & 31u; // always 0, 8, 16, or 24 -> sh + 40 <= 64
+            uint gi = (col >> 6) + lg;
+            ulong b0 = (ulong(words[wi]) | (ulong(words[wi + 1u]) << 32)) >> sh;
+            ulong b1 = (ulong(words[ws + wi]) | (ulong(words[ws + wi + 1u]) << 32)) >> sh;
+            float sc0 = unpack_bf16_1(sc[gi]), bi0 = unpack_bf16_1(bi[gi]);
+            float sc1 = unpack_bf16_1(sc[ps + gi]), bi1 = unpack_bf16_1(bi[ps + gi]);
+            float4 wa0 = fma(float4(uint(b0) & 31u, uint(b0 >> 5) & 31u, uint(b0 >> 10) & 31u, uint(b0 >> 15) & 31u), sc0, bi0);
+            float4 wb0 = fma(float4(uint(b0 >> 20) & 31u, uint(b0 >> 25) & 31u, uint(b0 >> 30) & 31u, uint(b0 >> 35) & 31u), sc0, bi0);
+            float4 wa1 = fma(float4(uint(b1) & 31u, uint(b1 >> 5) & 31u, uint(b1 >> 10) & 31u, uint(b1 >> 15) & 31u), sc1, bi1);
+            float4 wb1 = fma(float4(uint(b1 >> 20) & 31u, uint(b1 >> 25) & 31u, uint(b1 >> 30) & 31u, uint(b1 >> 35) & 31u), sc1, bi1);
+            uint c4 = (col >> 2) + lane * 2u;
             #pragma clang loop unroll(full)
             for (uint i = 0; i < N; ++i) {
                 float4 xa = x4[ulong(slots[i]) * cols4 + c4];
@@ -1750,26 +1779,27 @@ kernel void resident_down_flex(constant ResidentMoE &s [[buffer(0)]],
     ResidentPlane plane = selected[pos.y];
     bool use_q8 = is_shared && ((s.flags & 2u) != 0u);
     bool use_g32 = !is_shared && ((s.flags & 1u) != 0u);
+    bool use_q5 = !is_shared && ((s.flags & 4u) != 0u);
     if (!use_matches) {
         uint slots[1] = {pos.y};
-        resident_down_flex_n<1>(s, plane, use_q8, use_g32, x, y, invalid, slots, row_pair, lane);
+        resident_down_flex_n<1>(s, plane, use_q8, use_g32, use_q5, x, y, invalid, slots, row_pair, lane);
         return;
     }
     uint match = matches[pos.y], count = match >> 8, cur = match & 255u;
     if (!count) return;
     if (count == 1u) {
         uint slots[1] = {pos.y};
-        resident_down_flex_n<1>(s, plane, use_q8, use_g32, x, y, invalid, slots, row_pair, lane);
+        resident_down_flex_n<1>(s, plane, use_q8, use_g32, use_q5, x, y, invalid, slots, row_pair, lane);
     } else if (count == 2u) {
         uint slots[2] = {pos.y, cur};
-        resident_down_flex_n<2>(s, plane, use_q8, use_g32, x, y, invalid, slots, row_pair, lane);
+        resident_down_flex_n<2>(s, plane, use_q8, use_g32, use_q5, x, y, invalid, slots, row_pair, lane);
     } else if (count == 3u) {
         uint s2 = matches[cur] & 255u;
         uint slots[3] = {pos.y, cur, s2};
-        resident_down_flex_n<3>(s, plane, use_q8, use_g32, x, y, invalid, slots, row_pair, lane);
+        resident_down_flex_n<3>(s, plane, use_q8, use_g32, use_q5, x, y, invalid, slots, row_pair, lane);
     } else {
         uint s2 = matches[cur] & 255u, s3 = matches[s2] & 255u;
         uint slots[4] = {pos.y, cur, s2, s3};
-        resident_down_flex_n<4>(s, plane, use_q8, use_g32, x, y, invalid, slots, row_pair, lane);
+        resident_down_flex_n<4>(s, plane, use_q8, use_g32, use_q5, x, y, invalid, slots, row_pair, lane);
     }
 }

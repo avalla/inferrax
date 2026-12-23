@@ -24,6 +24,25 @@ pub use server::{Server, ServerConfig, ServerStats};
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Signal in-flight long-running prefills and engine ticks to abort cleanly.
+pub fn request_interrupt() {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+/// Reset the process-wide interrupt flag (called when starting a new server session).
+pub fn clear_interrupt() {
+    INTERRUPTED.store(false, Ordering::Relaxed);
+}
+
+/// Returns `true` if a clean shutdown interrupt (e.g. Ctrl-C) has been requested.
+#[inline]
+pub(crate) fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
 
 /// Input/output width and per-expert hidden width must be positive multiples of 32.
 /// The GPU selector supports at most 128 experts and 8 selected experts.

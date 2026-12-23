@@ -1851,6 +1851,45 @@ mod tests {
     }
 
     #[test]
+    fn quant_simt_q512_handles_large_outlier_activations_without_nan() {
+        let engine = QuantEngine::new().unwrap();
+        let (rows, cols) = (1024usize, 1024usize);
+        let w = deterministic_data(rows * cols, 0x11223344, 0.25, true);
+        let mut x4 = deterministic_data(4 * cols, 0x55667788, 1.0, false);
+        // Inject realistic transformer activation outliers (>65504 / 6) that previously
+        // overflowed half4 dot(wa, xa) to +-Inf -> NaN in quant_simt_quads512_impl.
+        for m in 0..4 {
+            x4[m * cols] = 15_000.0;
+            x4[m * cols + 1] = -15_000.0;
+            x4[m * cols + 2] = 12_000.0;
+            x4[m * cols + 3] = -12_000.0;
+        }
+        for fmt in [
+            QuantFormat::MxFp4,
+            QuantFormat::NvFp4,
+            QuantFormat::MxInt4,
+            QuantFormat::Int4Row,
+            QuantFormat::Int4Affine,
+        ] {
+            let qm = QuantMatrix::from_f32(fmt, rows, cols, &w).unwrap();
+            let w_deq = qm.dequantize_f32();
+            let gpu = engine.upload(&qm).unwrap();
+            for m_test in [1usize, 4usize] {
+                let ref_y = cpu_matmul(&x4[..m_test * cols], &w_deq, m_test, rows, cols);
+                let got_y = engine
+                    .matmul_with_dispatch(&gpu, &x4[..m_test * cols], m_test, QuantDispatch::Simt)
+                    .unwrap();
+                assert!(
+                    got_y.iter().all(|v| v.is_finite()),
+                    "{fmt:?} M={m_test} produced non-finite output on outlier activations"
+                );
+                let err = rel_rmse(&got_y, &ref_y);
+                assert!(err < 1e-3, "{fmt:?} M={m_test} outlier rel_rmse={err:.6}");
+            }
+        }
+    }
+
+    #[test]
     fn rejects_invalid_shapes_and_nonfinite_inputs() {
         let engine = QuantEngine::new().unwrap();
         assert!(QuantFormat::parse("bogus").is_err());

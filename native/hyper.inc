@@ -58,7 +58,7 @@ static bool encode_final_tail(EmlxLinear *linear, id<MTLCommandBuffer> command,
     size_t scratch_cursor = cursor;
     if (!plan_direct(tail->down, count, scratch_cursor, limit, &down_s)) return false;
     scratch_cursor = down_s.end;
-    bool fused_up = count <= 8 && tail->up->layout.cols == 256 &&
+    bool fused_up = count <= 8 && tail->up->layout.quant_fmt == 0u && tail->up->layout.cols == 256 &&
         tail->up->layout.bits == 4 && tail->up->layout.group == 64 && tail->up->layout.format == 2;
     if (!plan_direct(tail->up, count, scratch_cursor, limit, &up_s)) return false;
 
@@ -478,7 +478,7 @@ static void encode_mixer(EmlxLinear *linear, id<MTLCommandBuffer> command,
     // Project all four streams for a column and mix immediately for count <= 8
     // (0 extra barriers, 0 intermediate DRAM; saves 0.45-0.57ms at M=6..8 vs NAX+HcMix).
     Layout up = jobs[2].layout;
-    if (count <= 8 && up.cols == 256 && up.bits == 4 && up.group == 64 && up.format == 2) {
+    if (count <= 8 && up.quant_fmt == 0u && up.cols == 256 && up.bits == 4 && up.group == 64 && up.format == 2) {
         id<MTLBuffer> weights = (__bridge id<MTLBuffer>)jobs[2].packed;
         id<MTLComputePipelineState> pipeline = linear->pipelines[HcUpMix + (count - 1)];
         size_t group = pipeline.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
