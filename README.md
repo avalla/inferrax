@@ -118,13 +118,24 @@ All timings measured on an **Apple M5 Max** (40-core GPU, 18-core CPU, 64 GiB un
 
 ### On-load shared weight quantization (`--quant`, Mistral 5 95B-A7B)
 
-| Format | Shared RAM | Ordinary (`lookahead=0`) | Built-in MTP (`lookahead=3`) |
-| --- | ---: | ---: | ---: |
-| `bf16` | ~9.0 GiB | 42.7 tok/s | 103.7 tok/s |
-| `native` | 4.31 GiB | 72.6 tok/s | 140.8 tok/s |
-| `nvfp4` | 2.39 GiB | 106.4 tok/s | 171.1 tok/s |
-| `mxfp4` | 2.27 GiB | 111.3 tok/s | 160.1 tok/s |
-| `int4-row` | ~2.3 GiB | **117.5 tok/s** | **175.0 tok/s** |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/kld-dark.gif">
+    <img src="docs/kld-light.gif" alt="Animated full-vocabulary KL divergence, top-5/top-1 token agreement, and shared weight footprint across --quant formats on Mistral 5 95B-A7B." width="780">
+  </picture>
+</p>
+
+By default, tiny routers/gates, wide-residual `mix_weight`, `.mtp.` layers, routed experts, and `lm_head` (under 4-bit formats) remain at native precision. Full-vocabulary KLD measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 245 steps against unmodified `native`:
+
+| Format | Shared RAM | Mean KLD | Top-1 / Top-5 | Ordinary (`lookahead=0`) | Built-in MTP (`lookahead=3`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `native` *(default)* | 4.31 GiB | `0.00000` | 100.0% / 100.0% | 72.6 tok/s | 140.8 tok/s |
+| `bf16` | 7.92 GiB | `0.00170` | 98.4% / 100.0% | 42.7 tok/s | 103.7 tok/s |
+| `int8-row` | 4.08 GiB | `0.00259` | 98.0% / 100.0% | — | — |
+| `mxfp8` | 4.19 GiB | `0.00718` | 95.5% / 100.0% | — | — |
+| `nvfp4` | 2.76 GiB | `0.07640` | 83.3% / 99.2% | 106.4 tok/s | 171.1 tok/s |
+| `mxfp4` | 2.67 GiB | `0.07791` | 86.5% / 100.0% | 111.3 tok/s | 160.1 tok/s |
+| `int4-row` | 2.57 GiB | `0.21265` | 76.7% / 97.1% | **117.5 tok/s** | **175.0 tok/s** |
 
 *(About `llama.cpp`: `llama.cpp 2.89.0` requires GGUF rather than MLX SafeTensors and does not yet include `mistral_large5`; `benchmarks/compare.py llama` includes a drop-in OpenAI SSE runner for GGUF users — see [BENCHMARKS.md](BENCHMARKS.md#llamacpp-comparison).)*
 

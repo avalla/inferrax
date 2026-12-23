@@ -77,6 +77,13 @@ Re-quantizing dense/shared projections (`--quant`) on load yields real hardware 
 
 ### Shared-Weight Quantization Quality (Full-Vocabulary KL Divergence & Perplexity)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/kld-dark.gif">
+    <img src="docs/kld-light.gif" alt="Animated full-vocabulary KL divergence, top-5/top-1 agreement, and shared weight footprint across quantization formats on Mistral 5 95B-A7B." width="800">
+  </picture>
+</p>
+
 Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 245 next-token full-vocabulary distributions on Mistral 5 95B-A7B (`expert_cache=16384 MiB`), compared against the unmodified `native` checkpoint (`--quant` omitted). By default, tiny routers/gates, wide-residual `mix_weight`, `.mtp.` layers, routed `.switch_mlp.` experts, and `lm_head` (under 4-bit formats) remain at native precision:
 
 | Format (`--quant`) | Shared RAM | Mean KLD | p95 KLD | Max KLD | Top-1 Match | Top-5 Match | PPL |

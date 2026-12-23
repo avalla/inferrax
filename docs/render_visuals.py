@@ -799,11 +799,207 @@ def build_hud_gif() -> None:
     )
 
 
+# =============================================================================
+# 5. 2x Retina Zero-Dither Animated KLD / Quantization Quality GIF (`docs/kld-{dark,light}.gif`)
+# =============================================================================
+KLD_SLIDES = [
+    (
+        "Mistral 5 95B-A7B · Full-Vocab KL Divergence vs Native (lower is better)",
+        "KLD",
+        0.22,
+        [
+            ("bf16",     0.00170, "0.00170", "secondary", "98.4% top-1 · PPL 8.05"),
+            ("int8-row", 0.00259, "0.00259", "secondary", "98.0% top-1 · PPL 8.03"),
+            ("mxfp8",    0.00718, "0.00718", "secondary", "95.5% top-1 · PPL 7.95"),
+            ("nvfp4",    0.07640, "0.07640", "primary",   "83.3% top-1 · native lm_head"),
+            ("mxfp4",    0.07791, "0.07791", "primary",   "86.5% top-1 · native lm_head"),
+            ("int4-row", 0.21265, "0.21265", "warn",      "76.7% top-1 · fastest 175 t/s"),
+        ],
+    ),
+    (
+        "Mistral 5 95B-A7B · Top-5 & Top-1 Token Agreement vs Native (245 steps)",
+        "%",
+        100.0,
+        [
+            ("bf16",     100.0, "100.0%", "secondary", "98.4% top-1 · 7.92 GiB shr"),
+            ("int8-row", 100.0, "100.0%", "secondary", "98.0% top-1 · 4.08 GiB shr"),
+            ("mxfp8",    100.0, "100.0%", "secondary", "95.5% top-1 · 4.19 GiB shr"),
+            ("mxfp4",    100.0, "100.0%", "primary",   "86.5% top-1 · 2.67 GiB shr"),
+            ("nvfp4",     99.2, " 99.2%", "primary",   "83.3% top-1 · 2.76 GiB shr"),
+            ("int4-row",  97.1, " 97.1%", "warn",      "76.7% top-1 · 2.57 GiB shr"),
+        ],
+    ),
+    (
+        "Mistral 5 95B-A7B · Shared Weight Footprint (--quant, lower is better)",
+        "GiB",
+        8.2,
+        [
+            ("int4-row", 2.57, "2.57 GiB", "primary",   "-40% vs native · 175.0 tok/s"),
+            ("mxfp4",    2.67, "2.67 GiB", "primary",   "-38% vs native · 160.1 tok/s"),
+            ("nvfp4",    2.76, "2.76 GiB", "primary",   "-36% vs native · 171.1 tok/s"),
+            ("int8-row", 4.08, "4.08 GiB", "secondary", " -5% vs native · 0.0026 KLD"),
+            ("mxfp8",    4.19, "4.19 GiB", "secondary", " -3% vs native · 0.0072 KLD"),
+            ("bf16",     7.92, "7.92 GiB", "baseline",  "1.8× native    · 103.7 tok/s"),
+        ],
+    ),
+]
+
+
+def build_kld_gifs() -> None:
+    S = 2
+    W, H = 840, 294
+    PAD = 26
+    X0 = 132
+    BAR_W = 286
+    BAR_H = 18
+    TITLE_Y = 24
+    ROW_Y = 74
+    LINE = 33
+
+    f_title = mono(13.5 * S, "Semibold")
+    f_lbl = mono(12.5 * S, "Regular")
+    f_lbl_b = mono(12.5 * S, "Semibold")
+    f_val = mono(12.5 * S, "Bold")
+    f_note = mono(11.2 * S, "Regular")
+    f_foot = mono(10.2 * S, "Regular")
+
+    TRANS_FRAMES = 14
+    TRANS_MS = 32
+    HOLD_MS = 3000
+
+    for mode, th in SPEEDUP_THEMES.items():
+        canvas = hex_rgb(th["canvas"])
+        bg = hex_rgb(th["bg"])
+        border = hex_rgb(th["border"])
+        ink = hex_rgb(th["ink"])
+        dim = hex_rgb(th["dim"])
+        track = hex_rgb(th["track"])
+
+        def kind_col(k: str) -> tuple[int, int, int]:
+            return hex_rgb(th[k])
+
+        def slide_ratios(idx: int) -> list[float]:
+            _, _, mx, rows = KLD_SLIDES[idx]
+            return [max(0.015, min(1.0, r[1] / mx)) for r in rows]
+
+        rgb_frames: list[Image.Image] = []
+        hold_frames: list[Image.Image] = []
+        durations: list[int] = []
+        n_slides = len(KLD_SLIDES)
+
+        for s_idx in range(n_slides):
+            prev_idx = (s_idx - 1) % n_slides
+            r_prev = slide_ratios(prev_idx)
+            r_cur = slide_ratios(s_idx)
+            title, _unit, _mx, rows = KLD_SLIDES[s_idx]
+
+            steps = [(k / TRANS_FRAMES, TRANS_MS) for k in range(1, TRANS_FRAMES)] + [(1.0, HOLD_MS)]
+            for raw_p, dur in steps:
+                ep = ease_in_out(raw_p)
+                text_alpha = ease_in_out(max(0.0, (raw_p - 0.25) / 0.75)) if raw_p < 1.0 else 1.0
+
+                im = Image.new("RGB", (W * S, H * S), canvas)
+                d = ImageDraw.Draw(im)
+                d.rounded_rectangle(
+                    (1 * S, 1 * S, (W - 2) * S, (H - 2) * S),
+                    radius=11 * S,
+                    fill=bg,
+                    outline=border,
+                    width=1 * S,
+                )
+
+                for di in range(n_slides):
+                    dx = (W - PAD - (n_slides - 1 - di) * 14) * S
+                    dy = (TITLE_Y + 8) * S
+                    dc = kind_col("primary") if di == s_idx else border
+                    rr = 3.5 * S if di == s_idx else 2.5 * S
+                    d.ellipse((dx - rr, dy - rr, dx + rr, dy + rr), fill=dc)
+
+                d.text((PAD * S, TITLE_Y * S), title, font=f_title, fill=blend_rgb(bg, ink, text_alpha))
+                d.line(
+                    (PAD * S, (TITLE_Y + 28) * S, (W - PAD) * S, (TITLE_Y + 28) * S),
+                    fill=border,
+                    width=1 * S,
+                )
+
+                for r_i, (label, _val, val_s, kind, note) in enumerate(rows):
+                    y = (ROW_Y + r_i * LINE) * S
+                    is_hi = kind in ("primary", "secondary")
+                    lbl_col = blend_rgb(bg, ink if is_hi else dim, text_alpha)
+                    d.text(
+                        (PAD * S, y),
+                        label,
+                        font=f_lbl_b if kind == "primary" else f_lbl,
+                        fill=lbl_col,
+                    )
+
+                    d.rounded_rectangle(
+                        (X0 * S, y + 1 * S, (X0 + BAR_W) * S, y + (BAR_H + 1) * S),
+                        radius=4 * S,
+                        fill=track,
+                    )
+                    frac = lerp(r_prev[r_i], r_cur[r_i], ep)
+                    bw = max(6 * S, int(round(frac * BAR_W * S)))
+                    d.rounded_rectangle(
+                        (X0 * S, y + 1 * S, X0 * S + bw, y + (BAR_H + 1) * S),
+                        radius=4 * S,
+                        fill=kind_col(kind),
+                    )
+
+                    vx = (X0 + BAR_W + 16) * S
+                    vc = blend_rgb(
+                        bg,
+                        kind_col(kind) if kind in ("primary", "secondary", "warn") else ink,
+                        text_alpha,
+                    )
+                    d.text((vx, y), f"{val_s:>8}", font=f_val, fill=vc)
+                    d.text(
+                        (vx + 90 * S, y + 2 * S),
+                        note,
+                        font=f_note,
+                        fill=blend_rgb(bg, dim, text_alpha),
+                    )
+
+                d.text(
+                    (PAD * S, (H - 22) * S),
+                    "examples/quant_kld.rs · 245 full-vocab steps · native default: 4.31 GiB, 0.00000 KLD, PPL 8.031",
+                    font=f_foot,
+                    fill=dim,
+                )
+
+                rgb_frames.append(im)
+                if raw_p == 1.0:
+                    hold_frames.append(im)
+                durations.append(dur)
+
+        forced = [canvas, bg, border, ink, dim, track]
+        for k in ("primary", "secondary", "baseline", "muted", "warn"):
+            c = kind_col(k)
+            forced.append(c)
+            for step in range(1, 7):
+                forced.append(blend_rgb(bg, c, step / 7.0))
+        for step in range(1, 10):
+            forced.append(blend_rgb(bg, ink, step / 10.0))
+            forced.append(blend_rgb(bg, dim, step / 10.0))
+
+        pal = build_global_palette(hold_frames, forced)
+        q_frames = [quantize_crisp(f, pal) for f in rgb_frames]
+        q_frames[0].save(
+            OUT / f"kld-{mode}.gif",
+            save_all=True,
+            append_images=q_frames[1:],
+            duration=durations,
+            loop=0,
+            optimize=True,
+        )
+
+
 if __name__ == "__main__":
     build_speedup_gifs()
     build_pipeline_pngs()
     build_memory_pngs()
     build_hud_gif()
+    build_kld_gifs()
     for p in sorted(OUT.glob("*")):
         if p.suffix in (".png", ".gif"):
             print(f"{p.name:24s} {p.stat().st_size / 1024:6.1f} KB")
