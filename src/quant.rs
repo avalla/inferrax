@@ -1835,6 +1835,22 @@ mod tests {
     }
 
     #[test]
+    fn bf16_large_q512_and_k4_match_cpu_oracle() {
+        let engine = QuantEngine::new().unwrap();
+        for &(rows, cols, m) in &[(2048usize, 4096usize, 1usize), (512, 4096, 1), (1024, 2048, 4)] {
+            let w_f32 = deterministic_data(rows * cols, 0x77665544 + rows as u64, 0.04, true);
+            let x = deterministic_data(m * cols, 0x33221100 + rows as u64, 0.5, false);
+            let qm = QuantMatrix::from_f32(QuantFormat::Bf16, rows, cols, &w_f32).unwrap();
+            let w_deq = qm.dequantize_f32();
+            let gpu = engine.upload(&qm).unwrap();
+            let ref_y = cpu_matmul(&x, &w_deq, m, rows, cols);
+            let got_y = engine.matmul(&gpu, &x, m).unwrap();
+            let err = rel_rmse(&got_y, &ref_y);
+            assert!(err < 0.005, "Bf16 ({rows}x{cols}, M={m}) rel_rmse={err:.5}");
+        }
+    }
+
+    #[test]
     fn rejects_invalid_shapes_and_nonfinite_inputs() {
         let engine = QuantEngine::new().unwrap();
         assert!(QuantFormat::parse("bogus").is_err());

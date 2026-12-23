@@ -72,8 +72,29 @@ Re-quantizing dense/shared projections (`--quant`) on load yields real hardware 
 | `bf16` | ~9.0 GiB | 42.7 tok/s | 103.7 tok/s |
 | `native` (checkpoint Q8/Q4) | 4.31 GiB | 72.6 tok/s | 140.8 tok/s |
 | `nvfp4` | 2.39 GiB | 106.4 tok/s | 171.1 tok/s *(80% acc)* |
-| `mxfp4` | 2.27 GiB | 111.3 tok/s | 160.1–171 tok/s |
-| `int4-row` | ~2.3 GiB | **117.5 tok/s** | **175.0 tok/s** |
+| `mxfp4` | 2.27–2.67 GiB *(2.67 w/ native `lm_head`)* | 111.3 tok/s | 160.1–171 tok/s |
+| `int4-row` | 2.15–2.57 GiB *(2.57 w/ native `lm_head`)* | **117.5 tok/s** | **175.0 tok/s** |
+
+### Shared-Weight Quantization Quality (Full-Vocabulary KL Divergence & Perplexity)
+
+Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 245 next-token full-vocabulary distributions on Mistral 5 95B-A7B (`expert_cache=16384 MiB`), compared against the unmodified `native` checkpoint (`--quant` omitted). By default, tiny routers/gates, wide-residual `mix_weight`, `.mtp.` layers, routed `.switch_mlp.` experts, and `lm_head` (under 4-bit formats) remain at native precision:
+
+| Format (`--quant`) | Shared RAM | Mean KLD | p95 KLD | Max KLD | Top-1 Match | Top-5 Match | PPL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `native` *(default)* | 4.31 GiB | `0.00000` | `0.00000` | `0.00000` | 100.0% | 100.0% | 8.031 |
+| `bf16` | 7.92 GiB | `0.00170` | `0.00794` | `0.03089` | 98.4% | 100.0% | 8.048 |
+| `int8-row` | 4.08 GiB | `0.00259` | `0.01031` | `0.02350` | 98.0% | 100.0% | 8.025 |
+| `mxfp8` | 4.19 GiB | `0.00718` | `0.02540` | `0.11765` | 95.5% | 100.0% | 7.948 |
+| `nvfp4` *(native `lm_head`)* | 2.76 GiB | `0.07640` | `0.34146` | `1.41778` | 83.3% | 99.2% | 8.382 |
+| `mxfp4` *(native `lm_head`)* | 2.67 GiB | `0.07791` | `0.27879` | `0.68770` | 86.5% | 100.0% | 8.704 |
+| `int4-row` *(native `lm_head`)* | 2.57 GiB | `0.21265` | `0.65144` | `1.37979` | 76.7% | 97.1% | 8.217 |
+
+Reproduce on any supported checkpoint:
+
+```sh
+cargo run --release --locked --example quant_kld -- \
+  /path/to/checkpoint native,bf16,int8-row,mxfp8,nvfp4,mxfp4,int4-row 16384
+```
 
 *(Microbenchmark DRAM-ring `examples/quant_ratio`: 4-bit formats achieve **3.3×–4.5×** speedup over FP16 at `M=1` at `430–473 GB/s` effective bandwidth, and **1.4×–1.6×** over FP16 at `M=512` via Metal 4.1 NAX `128×64` kernels at `76–92 TFLOPS`.)*
 
@@ -99,8 +120,8 @@ A 95B-parameter MoE checkpoint takes **46.55 GiB** on disk. Conventional engines
    - In real coding/chat sessions, expert routing is heavily power-law skewed: only **~19–21 GiB** of the 46.55 GiB model is ever active across a session, leaving **>50% of the checkpoint cold on SSD**.
 2. **Overlapped Selected-Only Prefetch During Prefill**:
    - In prefill, `inferrax` splits each MoE layer into a fast (~0.8 ms) route-only dispatch, kicks off multi-threaded storage reads for only the missing selected experts, and overlaps that I/O with GPU attention + shared FFN execution.
-3. **On-Load Micro-Scaling Quantization (`--quant mxfp4` / `nvfp4`)**:
-   - Non-routed shared projections (attention, wide-residual mixers, shared experts, `lm_head`) shrink from **4.31 GiB** (native) / **9.0 GiB** (BF16) down to **2.27 GiB** in `MXFP4`, while also accelerating GEMV decode by **~1.5×–2.6×**.
+3. **On-Load Micro-Scaling Quantization (`--quant mxfp4` / `nvfp4` / `int8-row`)**:
+   - Non-routed shared projections (attention projections and shared experts; routers, wide-residual `mix_weight`, `.mtp.`, and `lm_head` stay native by default under 4-bit formats) shrink from **4.31 GiB** (native) / **7.92 GiB** (BF16) down to **~2.67 GiB** in `MXFP4`, while also accelerating GEMV decode by **~1.5×–2.6×**. Users prioritizing near-zero KLD (`0.0026`) can use `--quant native` (default) or `--quant int8-row`.
 4. **FP16 KV Cache + Bounded Multi-Checkpoint Prefix Snapshots**:
    - Full-attention MQA KV caches use FP16 (`--kv-cache fp16`), and rolling prefix-cache snapshots clone only fixed-size recurrent GDP states (`~32 MiB`/snapshot, capped across the cache).
 

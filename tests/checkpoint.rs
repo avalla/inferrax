@@ -633,3 +633,71 @@ fn rejects_affine_embedding_overflow() {
     let c = f.open().unwrap();
     assert!(c.row("x", 0).unwrap_err().contains("non-finite"));
 }
+
+#[test]
+fn resolves_unprefixed_per_layer_quantization_overrides_for_vlm_checkpoints() {
+    // Reproduces Unsloth VLM MLX checkpoints where SafeTensors tensors use
+    // `language_model.model.*` while `config.json` quantization overrides omit
+    // the `language_model.` prefix and assign mixed bits (e.g. 8-bit attention, 5-bit down_proj).
+    let f = Fixture::new();
+    f.json("config.json", json!({
+        "quantization": {
+            "bits": 4,
+            "group_size": 64,
+            "mode": "affine",
+            "model.layers.0.linear_attn.in_proj_qkv": {
+                "bits": 8,
+                "group_size": 64,
+                "mode": "affine"
+            },
+            "model.layers.0.mlp.switch_mlp.down_proj": {
+                "bits": 5,
+                "group_size": 64
+            }
+        }
+    }));
+    // Width = 64 -> 1 group of 64.
+    // 8-bit packed into U32: 64 * 8 / 32 = 16 U32s (64 bytes), scales/biases [1, 1] F32.
+    // 5-bit packed into U32: 64 * 5 / 32 = 10 U32s (40 bytes), scales/biases [1, 1] F32.
+    let mut data = Vec::new();
+    let q8_w_start = data.len();
+    data.extend(0u8..64u8); // 16 U32s = 64 bytes
+    let q8_s_start = data.len();
+    data.extend(1.0_f32.to_le_bytes());
+    let q8_b_start = data.len();
+    data.extend(0.0_f32.to_le_bytes());
+    let q5_w_start = data.len();
+    data.extend(vec![0u8; 40]); // 10 U32s = 40 bytes
+    let q5_s_start = data.len();
+    data.extend(1.0_f32.to_le_bytes());
+    let q5_b_start = data.len();
+    data.extend(2.0_f32.to_le_bytes());
+    f.shard("model.safetensors", json!({
+        "language_model.model.layers.0.linear_attn.in_proj_qkv.weight": {
+            "dtype": "U32", "shape": [1, 16], "data_offsets": [q8_w_start, q8_s_start]
+        },
+        "language_model.model.layers.0.linear_attn.in_proj_qkv.scales": {
+            "dtype": "F32", "shape": [1, 1], "data_offsets": [q8_s_start, q8_b_start]
+        },
+        "language_model.model.layers.0.linear_attn.in_proj_qkv.biases": {
+            "dtype": "F32", "shape": [1, 1], "data_offsets": [q8_b_start, q5_w_start]
+        },
+        "language_model.model.layers.0.mlp.switch_mlp.down_proj.weight": {
+            "dtype": "U32", "shape": [1, 10], "data_offsets": [q5_w_start, q5_s_start]
+        },
+        "language_model.model.layers.0.mlp.switch_mlp.down_proj.scales": {
+            "dtype": "F32", "shape": [1, 1], "data_offsets": [q5_s_start, q5_b_start]
+        },
+        "language_model.model.layers.0.mlp.switch_mlp.down_proj.biases": {
+            "dtype": "F32", "shape": [1, 1], "data_offsets": [q5_b_start, data.len()]
+        }
+    }), &data);
+    let c = f.open().unwrap();
+    let row8 = c.row("language_model.model.layers.0.linear_attn.in_proj_qkv", 0).unwrap();
+    assert_eq!(row8.len(), 64);
+    assert_eq!(row8[0], 0.0);
+    assert_eq!(row8[63], 63.0);
+    let row5 = c.row("language_model.model.layers.0.mlp.switch_mlp.down_proj", 0).unwrap();
+    assert_eq!(row5.len(), 64);
+    assert!(row5.iter().all(|&v| (v - 2.0).abs() < 1e-6));
+}

@@ -64,6 +64,7 @@ pub struct Checkpoint {
     shared_generation: u64,
     kv_fp16: bool,
     target_quant: Option<QuantFormat>,
+    quant_lm_head: bool,
     act_quant: ActQuantMode,
     entries: Vec<Entry>,
     entry_index: HashMap<String, usize>,
@@ -240,7 +241,7 @@ impl Checkpoint {
             shards, sources, experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
-            kv_fp16: false, target_quant: None, act_quant: ActQuantMode::Auto })
+            kv_fp16: false, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto })
     }
 
     /// Store GQA KV caches in FP16 (`half`) instead of FP32, halving KV memory
@@ -270,6 +271,22 @@ impl Checkpoint {
     }
 
     pub fn target_quant(&self) -> Option<QuantFormat> { self.target_quant }
+
+    /// Allow 4-bit `--quant` target requantization to also requantize `lm_head`.
+    /// Disabled by default so `lm_head` stays at native precision under 4-bit formats
+    /// (preserving output logit fidelity at minimal memory cost).
+    pub fn set_quant_lm_head(&mut self, enabled: bool) {
+        if self.quant_lm_head != enabled {
+            for entry in &mut self.entries {
+                entry.packed.take();
+                entry.quant_meta.take();
+            }
+            *self.qwen4_template.borrow_mut() = None;
+            self.shared_used.set(0);
+            self.shared_generation = self.shared_generation.wrapping_add(1);
+            self.quant_lm_head = enabled;
+        }
+    }
 
     /// Set dynamic activation quantization mode (`Off`, `Auto`, `Int8`, `Fp8`, `MxFp4`).
     pub fn set_act_quant(&mut self, mode: ActQuantMode) {
@@ -672,6 +689,29 @@ impl Checkpoint {
         Ok(matrix)
     }
 
+    fn quant_spec(&self, base: &str) -> (&Value, &Value) {
+        fn lookup<'a>(table: &'a Value, base: &str) -> Option<&'a Value> {
+            table
+                .get(base)
+                .or_else(|| base.strip_prefix("language_model.").and_then(|k| table.get(k)))
+                .or_else(|| {
+                    if !base.starts_with("language_model.") {
+                        table.get(&format!("language_model.{base}"))
+                    } else {
+                        None
+                    }
+                })
+        }
+        let defaults = self
+            .config
+            .get("quantization")
+            .unwrap_or(&self.config["quantization_config"]);
+        let spec = lookup(defaults, base)
+            .or_else(|| self.config.get("quantization_config").and_then(|t| lookup(t, base)))
+            .unwrap_or(defaults);
+        (defaults, spec)
+    }
+
     fn try_native_quant_layout<'a>(
         &'a self,
         base: &str,
@@ -681,12 +721,8 @@ impl Checkpoint {
         if let Some(existing) = t.native_quant.get() {
             return Ok(Some(existing));
         }
-        let defaults = self
-            .config
-            .get("quantization")
-            .unwrap_or(&self.config["quantization_config"]);
-        let spec = defaults.get(base).unwrap_or(defaults);
-        let Some(mode) = spec.get("mode").and_then(Value::as_str) else {
+        let (defaults, spec) = self.quant_spec(base);
+        let Some(mode) = spec.get("mode").or_else(|| defaults.get("mode")).and_then(Value::as_str) else {
             return Ok(None);
         };
         let fmt = match mode {
@@ -746,15 +782,15 @@ impl Checkpoint {
     }
 
     fn affine_layout(&self, base: &str, t: &Entry, cols: usize) -> Result<AffineLayout, String> {
-        let defaults = self.config.get("quantization").unwrap_or(&self.config["quantization_config"]);
-        let spec = defaults.get(base).unwrap_or(defaults);
-        let bits = spec["bits"].as_u64().unwrap_or(0) as usize;
-        let group = spec["group_size"].as_u64().unwrap_or(0) as usize;
+        let (defaults, spec) = self.quant_spec(base);
+        let bits = spec.get("bits").or_else(|| defaults.get("bits")).and_then(Value::as_u64).unwrap_or(0) as usize;
+        let group = spec.get("group_size").or_else(|| defaults.get("group_size")).and_then(Value::as_u64).unwrap_or(0) as usize;
+        let mode = spec.get("mode").or_else(|| defaults.get("mode"));
         if !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) || !matches!(group, 32 | 64 | 128)
-            || spec.get("mode").is_some_and(|mode| mode != "affine")
+            || mode.is_some_and(|m| m != "affine")
             || !(cols * 32).is_multiple_of(bits * group)
         {
-            return Err(format!("unsupported quantization or packed width for {base}: bits={bits}, group={group}, mode={}", spec["mode"]));
+            return Err(format!("unsupported quantization or packed width for {base}: bits={bits}, group={group}, mode={}", mode.unwrap_or(&Value::Null)));
         }
         let scales = self.entry(&format!("{base}.scales"))?;
         let biases = self.entry(&format!("{base}.biases"))?;
@@ -904,7 +940,7 @@ impl Checkpoint {
                     nq.tensor_scale,
                 )?;
                 if qm.as_bytes().len() <= remaining {
-                    if let Some(buffer) = self.gpu()?.upload_quant_packed(qm.as_bytes()) {
+                    if let Some(buffer) = self.gpu()?.upload_quant_packed(qm.as_bytes(), nq.format, qm.tensor_scale()) {
                         let bytes = buffer.bytes;
                         entry.packed.set(buffer).map_err(|_| "duplicate shared projection")?;
                         let _ = entry.quant_meta.set((nq.format, qm.tensor_scale()));
@@ -936,9 +972,19 @@ impl Checkpoint {
                 || base.contains(".mtp.");
             // Qwen4's singular `.shared_expert.` runs through resident_moe's affine indirect table.
             let is_qwen4_resident_shared = base.contains(".shared_expert.");
+            let is_lm_head = base.ends_with(".lm_head") || base == "lm_head";
             let eligible = eff_fmt.is_some_and(|fmt| {
+                let is_4bit = matches!(
+                    fmt,
+                    QuantFormat::Int4Affine
+                        | QuantFormat::MxInt4
+                        | QuantFormat::MxFp4
+                        | QuantFormat::NvFp4
+                        | QuantFormat::Int4Row
+                );
                 !is_tiny_router_or_gate
                     && !is_qwen4_resident_shared
+                    && !(is_lm_head && is_4bit && !self.quant_lm_head)
                     && !base.contains(".switch_mlp.")
                     && matrix.rows >= 64
                     && matrix.width >= 256
@@ -954,7 +1000,7 @@ impl Checkpoint {
                     matrix.affine,
                 )?;
                 if qm.as_bytes().len() <= remaining {
-                    if let Some(buffer) = self.gpu()?.upload_quant_packed(qm.as_bytes()) {
+                    if let Some(buffer) = self.gpu()?.upload_quant_packed(qm.as_bytes(), fmt, qm.tensor_scale()) {
                         let bytes = buffer.bytes;
                         entry.packed.set(buffer).map_err(|_| "duplicate shared projection")?;
                         let _ = entry.quant_meta.set((fmt, qm.tensor_scale()));
@@ -1320,12 +1366,11 @@ impl Checkpoint {
     /// Return byte size of one expert plane of an MXFP4 (`bits=4, group=32, U8` scales)
     /// stacked `[experts, rows, cols/8]` weight + `[experts, rows, cols/32]` scales tensor.
     pub(crate) fn mxfp4_plane_bytes(&self, base: &str) -> Result<Option<u32>, String> {
-        let defaults = self.config.get("quantization").unwrap_or(&self.config["quantization_config"]);
-        let spec = defaults.get(base).unwrap_or(defaults);
-        if spec.get("mode").and_then(Value::as_str) != Some("mxfp4")
-            || spec["bits"].as_u64() != Some(4)
-            || spec["group_size"].as_u64() != Some(32)
-        {
+        let (defaults, spec) = self.quant_spec(base);
+        let mode = spec.get("mode").or_else(|| defaults.get("mode")).and_then(Value::as_str);
+        let bits = spec.get("bits").or_else(|| defaults.get("bits")).and_then(Value::as_u64);
+        let group = spec.get("group_size").or_else(|| defaults.get("group_size")).and_then(Value::as_u64);
+        if mode != Some("mxfp4") || bits != Some(4) || group != Some(32) {
             return Ok(None);
         }
         let w = self.entry(&format!("{base}.weight"))?;

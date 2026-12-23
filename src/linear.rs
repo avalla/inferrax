@@ -56,6 +56,7 @@ pub(crate) struct Packed {
     pub bytes: usize,
     pub offset: usize,
     pub gpu_addr: u64,
+    pub quant: Option<(crate::quant::QuantFormat, f32)>,
     owned: bool,
 }
 
@@ -132,6 +133,7 @@ impl ExpertBuffer {
             bytes,
             offset,
             gpu_addr: slab.gpu_addr.saturating_add(offset as u64),
+            quant: None,
             owned: false,
         };
         Self { packed, contents: ptr, slab: Some((slab, slab_id, free)) }
@@ -397,7 +399,12 @@ impl Linear {
         unsafe { emlx_linear_set_act_quant(self.handle.as_ptr(), mode as u32) };
     }
 
-    pub(crate) fn upload_quant_packed(&self, bytes: &[u8]) -> Option<Packed> {
+    pub(crate) fn upload_quant_packed(
+        &self,
+        bytes: &[u8],
+        fmt: crate::quant::QuantFormat,
+        tensor_scale: f32,
+    ) -> Option<Packed> {
         let mut error = [0u8; 256];
         // SAFETY: `bytes` stays live across the synchronous GPU upload.
         let handle = unsafe {
@@ -414,6 +421,7 @@ impl Linear {
             bytes: bytes.len(),
             offset: 0,
             gpu_addr: 0,
+            quant: Some((fmt, tensor_scale)),
             owned: true,
         })
     }
@@ -494,7 +502,7 @@ impl Linear {
         let handle = unsafe { emlx_expert_storage(self.handle.as_ptr(), weights, params, bytes, &mut data) };
         let handle = NonNull::new(handle)?;
         let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
-        let packed = Packed { handle, bytes, offset: 0, gpu_addr, owned: true };
+        let packed = Packed { handle, bytes, offset: 0, gpu_addr, quant: None, owned: true };
         Some(ExpertBuffer { packed, contents: NonNull::new(data)?, slab: None })
     }
 
@@ -509,7 +517,7 @@ impl Linear {
             scales.as_ptr(), biases.as_ptr(), scales.len(), budget, &mut bytes, lanes) };
         NonNull::new(handle).map(|handle| {
             let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
-            Packed { handle, bytes, offset: 0, gpu_addr, owned: true }
+            Packed { handle, bytes, offset: 0, gpu_addr, quant: None, owned: true }
         })
     }
 
@@ -526,7 +534,7 @@ impl Linear {
         };
         NonNull::new(handle).map(|handle| {
             let gpu_addr = unsafe { emlx_packed_gpu_addr(handle.as_ptr()) };
-            Packed { handle, bytes: data.len(), offset, gpu_addr, owned: true }
+            Packed { handle, bytes: data.len(), offset, gpu_addr, quant: None, owned: true }
         })
     }
 
@@ -663,10 +671,14 @@ impl Linear {
                     (width, producer.output.cast_const())
                 }
             };
-            let layout = Layout::checked(
+            let mut layout = Layout::checked(
                 cols, job.rows, job.dtype, job.data.len(), job.affine,
             )
             .map_err(|e| format!("projection {index}: {e}"))?;
+            if let Some((fmt, tensor_scale)) = job.packed.and_then(|p| p.quant) {
+                layout.quant_fmt = 1 + (fmt as u32);
+                layout.tensor_scale = tensor_scale;
+            }
             let mut output = Vec::new();
             output.try_reserve_exact(job.rows).map_err(|e| e.to_string())?;
             output.resize(job.rows, 0.);
