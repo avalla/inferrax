@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png">
-    <img src="docs/logo-light.png" alt="Inferrax" width="340">
+    <img src="docs/logo-light.png" alt="Inferrax" width="360">
   </picture>
 </p>
 
