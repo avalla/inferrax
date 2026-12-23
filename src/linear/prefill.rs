@@ -3,7 +3,7 @@
 //! Operates on model-agnostic `NativeProjection` descriptors and existing
 //! `attention::State` / `PleState` / `ExpertCache` Metal buffers.
 
-use super::{Linear, NativeProjection, attention::Shape, c_char, c_void, metal_error};
+use super::{Linear, NativeProjection, attention::{QsaShape, Shape}, c_char, c_void, metal_error};
 use std::ptr;
 
 pub(crate) const PREFILL_MAX_SLOTS: usize = 8192;
@@ -54,6 +54,9 @@ pub(crate) struct PrefillPreMoeDesc {
     pub top_k: u32,
     pub normalize: u32,
     pub ple: *const PrefillPleDesc,
+    pub qsa: QsaShape,
+    pub qsa_raw_state: *mut *mut c_void,
+    pub qsa_block_state: *mut *mut c_void,
 }
 
 #[repr(C)]

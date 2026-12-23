@@ -2509,3 +2509,415 @@ kernel void gqa_all_1(constant AttentionShape &s [[buffer(0)]],
         out[h * dk + tid] = tot * logistic(g_raw);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Qwen4 Sparse Attention (QSA) Indexer & Block-Sparse GQA Kernels
+// ---------------------------------------------------------------------------
+
+struct QsaShape {
+    uint n_heads, head_dim, compress_ratio, block_topk;
+};
+
+struct QsaRunParams {
+    uint pos0, span, score_stride, max_blocks;
+    uint tok_first, pad0, pad1, pad2;
+};
+
+// Normalize + partial-RoPE indexer queries in-place inside `qk`, and append
+// raw indexer keys (FP16) into persistent `raw_k_buf[pos0 + t]`.
+// `weights` packs [q_norm (s.dk), k_norm (s.dk), q_layernorm (D), k_layernorm (D)].
+kernel void qsa_prepare_qk(constant AttentionShape &s [[buffer(0)]],
+                           constant QsaShape &qsa [[buffer(1)]],
+                           constant QsaRunParams &p [[buffer(2)]],
+                           device const float *weights [[buffer(3)]],
+                           device float *qk [[buffer(4)]],
+                           device half *raw_k_buf [[buffer(5)]],
+                           device const uint *stop [[buffer(6)]],
+                           device atomic_uint *invalid [[buffer(7)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    if (*stop) return;
+    uint h = group.x;
+    uint t = group.y;
+    if (h > qsa.n_heads || t >= p.span) return;
+    uint D = qsa.head_dim;
+    uint time = p.pos0 + t;
+    device float *row = qk + (ulong(t) * (qsa.n_heads + 1u) + h) * D;
+
+    if (h == qsa.n_heads) {
+        device half *dst = raw_k_buf + ulong(time) * D;
+        bool bad = false;
+        for (uint i = lane; i < D; i += 32u) {
+            float v = row[i];
+            bad |= !isfinite(v);
+            dst[i] = half(v);
+        }
+        if (simd_any(bad) && lane == 0) attention_error(invalid, p.tok_first + t);
+        return;
+    }
+
+    float ss = 0.0f;
+    bool bad = false;
+    for (uint i = lane; i < D; i += 32u) {
+        float v = row[i];
+        bad |= !isfinite(v);
+        ss += v * v;
+    }
+    if (simd_any(bad) && lane == 0) attention_error(invalid, p.tok_first + t);
+    float scale = rsqrt(simd_sum(ss) / float(D) + s.eps);
+    device const float *qnw = weights + 2u * s.dk;
+    uint idx_rotary = min(s.rotary, D);
+    uint pairs = idx_rotary / 2u;
+    for (uint i = lane; i < pairs; i += 32u) {
+        float a = row[i] * (scale * (qnw[i] + s.offset));
+        float b = row[i + pairs] * (scale * (qnw[i + pairs] + s.offset));
+        float angle = float(time) * pow(s.theta, -float(i) / float(pairs));
+        float sn = sin(angle), cs = cos(angle);
+        row[i] = a * cs - b * sn;
+        row[i + pairs] = b * cs + a * sn;
+    }
+    for (uint i = idx_rotary + lane; i < D; i += 32u) {
+        row[i] = row[i] * (scale * (qnw[i] + s.offset));
+    }
+}
+
+// Mean-pool each newly completed block b in [pos0/R .. (pos0+span)/R) from
+// `raw_k_buf`, apply k_layernorm (1+w) + partial RoPE at pos = b * R, and
+// append to `block_k_buf[b]`.
+kernel void qsa_pool_blocks(constant AttentionShape &s [[buffer(0)]],
+                            constant QsaShape &qsa [[buffer(1)]],
+                            constant QsaRunParams &p [[buffer(2)]],
+                            device const float *weights [[buffer(3)]],
+                            device const half *raw_k_buf [[buffer(4)]],
+                            device half *block_k_buf [[buffer(5)]],
+                            device const uint *stop [[buffer(6)]],
+                            uint group [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    if (*stop) return;
+    uint R = qsa.compress_ratio;
+    uint b_start = p.pos0 / R;
+    uint b_end = (p.pos0 + p.span) / R;
+    uint b = b_start + group;
+    if (b >= b_end) return;
+
+    uint D = qsa.head_dim;
+    threadgroup float tg_k[256];
+    float inv_r = 1.0f / float(R);
+    float ss = 0.0f;
+    for (uint i = lane; i < D; i += 32u) {
+        float acc = 0.0f;
+        for (uint r = 0; r < R; ++r) {
+            acc += float(raw_k_buf[ulong(b * R + r) * D + i]);
+        }
+        float v = acc * inv_r;
+        tg_k[i] = v;
+        ss += v * v;
+    }
+    float scale = rsqrt(simd_sum(ss) / float(D) + s.eps);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    device const float *knw = weights + 2u * s.dk + D;
+    uint idx_rotary = min(s.rotary, D);
+    uint pairs = idx_rotary / 2u;
+    float time = float(b * R);
+    device half *dst = block_k_buf + ulong(b) * D;
+    for (uint i = lane; i < pairs; i += 32u) {
+        float a = tg_k[i] * (scale * (knw[i] + s.offset));
+        float c = tg_k[i + pairs] * (scale * (knw[i + pairs] + s.offset));
+        float angle = time * pow(s.theta, -float(i) / float(pairs));
+        float sn = sin(angle), cs = cos(angle);
+        dst[i] = half(a * cs - c * sn);
+        dst[i + pairs] = half(c * cs + a * sn);
+    }
+    for (uint i = idx_rotary + lane; i < D; i += 32u) {
+        dst[i] = half(tg_k[i] * (scale * (knw[i] + s.offset)));
+    }
+}
+
+// Compute FP32 QSA block scores: sum_h max(dot(q_idx[h], block_k[b]), 0) / sqrt(D).
+// Grid: ((max_blocks + 3) / 4, span, 1), threads: (128, 1, 1) (4 blocks per TG).
+kernel void qsa_score_blocks(constant QsaShape &qsa [[buffer(0)]],
+                             constant QsaRunParams &p [[buffer(1)]],
+                             device const float *qk [[buffer(2)]],
+                             device const half *block_k_buf [[buffer(3)]],
+                             device float *scores [[buffer(4)]],
+                             device const uint *stop [[buffer(5)]],
+                             uint2 group [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint b = group.x * 4u + sg;
+    uint t = group.y;
+    if (t >= p.span) return;
+    uint complete_blocks = (p.pos0 + t + 1u) / qsa.compress_ratio;
+    if (complete_blocks <= qsa.block_topk || b >= complete_blocks) return;
+
+    uint D = qsa.head_dim;
+    float inv_sd = rsqrt(float(D));
+    float total = 0.0f;
+    if (D == 128u) {
+        float4 bk = float4(reinterpret_cast<device const half4 *>(block_k_buf)[ulong(b) * 32u + lane]);
+        device const float4 *q4 = reinterpret_cast<device const float4 *>(qk + ulong(t) * (qsa.n_heads + 1u) * 128u);
+        for (uint h = 0; h < qsa.n_heads; ++h) {
+            float d = simd_sum(dot(q4[h * 32u + lane], bk));
+            total += max(d, 0.0f);
+        }
+    } else {
+        device const half *bk = block_k_buf + ulong(b) * D;
+        device const float *qt = qk + ulong(t) * (qsa.n_heads + 1u) * D;
+        for (uint h = 0; h < qsa.n_heads; ++h) {
+            float d = 0.0f;
+            for (uint i = lane; i < D; i += 32u) d += qt[h * D + i] * float(bk[i]);
+            total += max(simd_sum(d), 0.0f);
+        }
+    }
+    if (lane == 0) scores[ulong(t) * p.score_stride + b] = total * inv_sd;
+}
+
+inline uint qsa_float_to_ord(float f) {
+    uint bits = as_type<uint>(f);
+    uint absbits = bits & 0x7fffffffu;
+    if (absbits >= 0x7f800000u) return (bits & 0x80000000u) ? 0u : 0xffffffffu;
+    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+// Exact 4-pass 256-bin histogram radix top-k block selection per token.
+// Grid: (span, 1, 1), threads: (256, 1, 1).
+kernel void qsa_topk_blocks(constant QsaShape &qsa [[buffer(0)]],
+                            constant QsaRunParams &p [[buffer(1)]],
+                            device const float *scores [[buffer(2)]],
+                            device uint *sel_blocks [[buffer(3)]],
+                            device const uint *stop [[buffer(4)]],
+                            uint t [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    if (*stop || t >= p.span) return;
+    uint complete_blocks = (p.pos0 + t + 1u) / qsa.compress_ratio;
+    if (complete_blocks <= qsa.block_topk) return;
+
+    device const float *sc = scores + ulong(t) * p.score_stride;
+    device uint *dst = sel_blocks + ulong(t) * qsa.block_topk;
+
+    threadgroup atomic_uint hist[256];
+    threadgroup uint chosen_prefix;
+    threadgroup uint remaining;
+    threadgroup atomic_uint out_cnt;
+
+    if (tid == 0) {
+        chosen_prefix = 0u;
+        remaining = qsa.block_topk;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint pass = 0; pass < 4u; ++pass) {
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint shift = 24u - pass * 8u;
+        uint pfx = chosen_prefix;
+        for (uint b = tid; b < complete_blocks; b += 256u) {
+            uint k = qsa_float_to_ord(sc[b]);
+            if (pass == 0u || (k >> (shift + 8u)) == pfx) {
+                uint bin = (k >> shift) & 255u;
+                atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint rem = remaining;
+            uint bin = 255u;
+            for (int i = 255; i >= 0; --i) {
+                uint c = atomic_load_explicit(&hist[i], memory_order_relaxed);
+                if (c >= rem) {
+                    bin = uint(i);
+                    break;
+                }
+                rem -= c;
+            }
+            chosen_prefix = (pfx << 8u) | bin;
+            remaining = rem;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint thresh = chosen_prefix;
+    if (tid == 0) atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint b = tid; b < complete_blocks; b += 256u) {
+        if (qsa_float_to_ord(sc[b]) > thresh) {
+            uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+            if (pos < qsa.block_topk) dst[pos] = b;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint b = tid; b < complete_blocks; b += 256u) {
+        if (qsa_float_to_ord(sc[b]) == thresh) {
+            uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+            if (pos < qsa.block_topk) dst[pos] = b;
+        }
+    }
+}
+
+// Block-sparse online-softmax GQA with sigmoid output gate (works on Metal 3.2/4.0/4.1,
+// supports both FP16 KV (s.gate == 2) and FP32 KV, handles both dense prefix tokens and
+// top-k block + incomplete-tail sparse tokens).
+// Grid: (s.heads, p.span, 1), threads: (256, 1, 1).
+kernel void gqa_qsa_sparse_attn(constant AttentionShape &s [[buffer(0)]],
+                                constant QsaShape &qsa [[buffer(1)]],
+                                constant QsaRunParams &p [[buffer(2)]],
+                                device const float *kv [[buffer(3)]],
+                                device const float *q [[buffer(4)]],
+                                device const uint *sel_blocks [[buffer(5)]],
+                                device float *out [[buffer(6)]],
+                                device const uint *stop [[buffer(7)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    uint h = group.x;
+    uint t = group.y;
+    if (h >= s.heads || t >= p.span) return;
+
+    threadgroup float tg_q[256];
+    threadgroup float tg_scores[256];
+    threadgroup uint tg_pos[256];
+    threadgroup float tg_m_new, tg_alpha, tg_tile_sum;
+
+    uint dk = s.dk;
+    uint length = p.pos0 + t + 1u;
+    uint R = qsa.compress_ratio;
+    uint complete_blocks = length / R;
+    bool use_sparse = (complete_blocks > qsa.block_topk);
+    uint sparse_blk_toks = qsa.block_topk * R;
+    uint tail_start = complete_blocks * R;
+    uint attend_len = use_sparse ? (sparse_blk_toks + (length - tail_start)) : length;
+
+    device const float *qt = q + ulong(t) * 2u * s.heads * dk;
+    device float *ot = out + ulong(t) * s.heads * dk;
+    if (tid < dk) tg_q[tid] = qt[2u * h * dk + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool kv_fp16 = (s.gate == 2u);
+    device const half *kvh = reinterpret_cast<device const half *>(kv);
+    uint kv_h = h / (s.heads / s.nk);
+    ulong kv_stride = ulong(2u * s.nk * dk);
+    ulong k_base = ulong(kv_h * dk);
+    ulong v_base = ulong((s.nk + kv_h) * dk + tid);
+    bool aligned4 = ((dk & 3u) == 0u);
+    uint dk4 = dk >> 2;
+    ulong kv_stride4 = ulong(2u * s.nk * dk4);
+    ulong k_base4 = ulong(kv_h * dk4);
+    device const half4 *kvh4 = reinterpret_cast<device const half4 *>(kv);
+    device const float4 *kv4 = reinterpret_cast<device const float4 *>(kv);
+    threadgroup const float4 *tg_q4 = reinterpret_cast<threadgroup const float4 *>(tg_q);
+    device const uint *sb = sel_blocks + ulong(t) * qsa.block_topk;
+    float inv_sqrt_dk = rsqrt(float(dk));
+
+    float acc = 0.0f;
+    float m_prev = -INFINITY;
+    float l_sum = 0.0f;
+
+    for (uint tile_start = 0; tile_start < attend_len; tile_start += 256u) {
+        uint tile_len = min(256u, attend_len - tile_start);
+        if (tid < tile_len) {
+            uint idx = tile_start + tid;
+            uint tpos;
+            if (!use_sparse) {
+                tpos = idx;
+            } else if (idx < sparse_blk_toks) {
+                tpos = sb[idx / R] * R + (idx % R);
+            } else {
+                tpos = tail_start + (idx - sparse_blk_toks);
+            }
+            tg_pos[tid] = tpos;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = sg; j < tile_len; j += 8u) {
+            uint tpos = tg_pos[j];
+            float sum = 0.0f;
+            if (aligned4) {
+                ulong base4 = ulong(tpos) * kv_stride4 + k_base4;
+                if (kv_fp16) {
+                    for (uint i = lane; i < dk4; i += 32u) sum += dot(tg_q4[i], float4(kvh4[base4 + i]));
+                } else {
+                    for (uint i = lane; i < dk4; i += 32u) sum += dot(tg_q4[i], kv4[base4 + i]);
+                }
+            } else {
+                ulong base = ulong(tpos) * kv_stride + k_base;
+                if (kv_fp16) {
+                    for (uint i = lane; i < dk; i += 32u) sum += tg_q[i] * float(kvh[base + i]);
+                } else {
+                    for (uint i = lane; i < dk; i += 32u) sum += tg_q[i] * kv[base + i];
+                }
+            }
+            float score = simd_sum(sum) * inv_sqrt_dk;
+            if (lane == 0) tg_scores[j] = score;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0) {
+            float m_tile = -INFINITY;
+            for (uint j = lane; j < tile_len; j += 32u) m_tile = max(m_tile, tg_scores[j]);
+            m_tile = simd_max(m_tile);
+            float m_new = max(m_prev, m_tile);
+            float alpha = (m_prev == -INFINITY) ? 0.0f : exp(m_prev - m_new);
+            float tsum = 0.0f;
+            for (uint j = lane; j < tile_len; j += 32u) {
+                float pv = isfinite(m_new) ? exp(tg_scores[j] - m_new) : 0.0f;
+                tg_scores[j] = pv;
+                tsum += pv;
+            }
+            tsum = simd_sum(tsum);
+            if (lane == 0) {
+                tg_m_new = m_new;
+                tg_alpha = alpha;
+                tg_tile_sum = tsum;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float alpha = tg_alpha;
+        m_prev = tg_m_new;
+        l_sum = l_sum * alpha + tg_tile_sum;
+        if (tid < dk) {
+            float y = acc * alpha;
+            uint j = 0;
+            if (kv_fp16) {
+                for (; j + 3u < tile_len; j += 4u) {
+                    float v0 = float(kvh[ulong(tg_pos[j + 0u]) * kv_stride + v_base]);
+                    float v1 = float(kvh[ulong(tg_pos[j + 1u]) * kv_stride + v_base]);
+                    float v2 = float(kvh[ulong(tg_pos[j + 2u]) * kv_stride + v_base]);
+                    float v3 = float(kvh[ulong(tg_pos[j + 3u]) * kv_stride + v_base]);
+                    y += tg_scores[j + 0u] * v0;
+                    y += tg_scores[j + 1u] * v1;
+                    y += tg_scores[j + 2u] * v2;
+                    y += tg_scores[j + 3u] * v3;
+                }
+                for (; j < tile_len; ++j) {
+                    y += tg_scores[j] * float(kvh[ulong(tg_pos[j]) * kv_stride + v_base]);
+                }
+            } else {
+                for (; j + 3u < tile_len; j += 4u) {
+                    float v0 = kv[ulong(tg_pos[j + 0u]) * kv_stride + v_base];
+                    float v1 = kv[ulong(tg_pos[j + 1u]) * kv_stride + v_base];
+                    float v2 = kv[ulong(tg_pos[j + 2u]) * kv_stride + v_base];
+                    float v3 = kv[ulong(tg_pos[j + 3u]) * kv_stride + v_base];
+                    y += tg_scores[j + 0u] * v0;
+                    y += tg_scores[j + 1u] * v1;
+                    y += tg_scores[j + 2u] * v2;
+                    y += tg_scores[j + 3u] * v3;
+                }
+                for (; j < tile_len; ++j) {
+                    y += tg_scores[j] * kv[ulong(tg_pos[j]) * kv_stride + v_base];
+                }
+            }
+            acc = y;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid < dk) {
+        ot[h * dk + tid] = (acc / l_sum) * logistic(qt[(2u * h + 1u) * dk + tid]);
+    }
+}

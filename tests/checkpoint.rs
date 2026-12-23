@@ -723,3 +723,227 @@ fn opens_huggingface_cache_symlinked_shards() {
     symlink(&blobs.0, bad.0.join("model.safetensors")).unwrap();
     assert!(bad.open().err().unwrap().contains("not a regular SafeTensors file"));
 }
+
+#[test]
+fn mistral5_gpu_2bit_and_3bit_moe_match_host_oracle_across_decode_and_prefill() {
+    for expert_bits in [2usize, 3usize] {
+        let f = Fixture::new();
+        let hidden = 512usize;
+        let vocab = 8usize;
+        let heads = 16usize;
+        let dim = 256usize;
+        let experts = 8usize;
+        let top_k = 2usize;
+        let latent = 256usize;
+        let moe_inter = 512usize;
+        let dense_inter = 512usize;
+
+        let mut qcfg = serde_json::Map::new();
+        qcfg.insert("bits".into(), json!(8));
+        qcfg.insert("group_size".into(), json!(64));
+        qcfg.insert("mode".into(), json!("affine"));
+        for p in ["w1", "w2"] {
+            qcfg.insert(
+                format!("language_model.model.layers.0.mlp.switch_mlp.{p}"),
+                json!({"bits": expert_bits, "group_size": 64, "mode": "affine"}),
+            );
+        }
+        f.json("config.json", json!({
+            "quantization": Value::Object(qcfg),
+            "text_config": {
+                "model_type": "mistral_large5",
+                "hidden_size": hidden,
+                "vocab_size": vocab,
+                "num_hidden_layers": 1,
+                "layer_types": ["full_attention"],
+                "ffn_layer_types": ["moe"],
+                "head_dim": dim,
+                "v_head_dim": dim,
+                "num_attention_heads": heads,
+                "num_key_value_heads": 1,
+                "tie_word_embeddings": false,
+                "num_residual_streams": 3,
+                "wide_residual_max_forget": 0.5,
+                "rms_norm_eps": 1e-6,
+                "index_topk": 128,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 2,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 64,
+                "linear_num_householder": 3,
+                "linear_conv_kernel_dim": 4,
+                "scoring_func": "sigmoid",
+                "router_bias_space": "score",
+                "norm_topk_prob": true,
+                "use_load_balancing_bias": true,
+                "n_shared_experts": 1,
+                "activation_tanh_clamp_scale": 16.0,
+                "n_routed_experts": experts,
+                "num_experts_per_tok": top_k,
+                "moe_latent_size": latent,
+                "moe_intermediate_size": moe_inter,
+                "intermediate_size": dense_inter,
+                "routed_scaling_factor": 1.25
+            }
+        }));
+
+        struct Builder {
+            header: serde_json::Map<String, Value>,
+            bytes: Vec<u8>,
+        }
+        impl Builder {
+            fn add_raw(&mut self, name: &str, dtype: &str, shape: &[usize], raw: &[u8]) {
+                let start = self.bytes.len();
+                self.bytes.extend_from_slice(raw);
+                self.header.insert(
+                    format!("language_model.{name}"),
+                    json!({"dtype": dtype, "shape": shape, "data_offsets": [start, self.bytes.len()]}),
+                );
+            }
+            fn add_f32(&mut self, name: &str, shape: &[usize], vals: &[f32]) {
+                let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.add_raw(name, "F32", shape, &raw);
+            }
+            fn add_bf16(&mut self, name: &str, shape: &[usize], vals: &[f32]) {
+                let raw: Vec<u8> = vals
+                    .iter()
+                    .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                    .collect();
+                self.add_raw(name, "BF16", shape, &raw);
+            }
+            fn add_q8(&mut self, base: &str, rows: usize, cols: usize, seed: usize) {
+                let groups = cols / 64;
+                let codes: Vec<u8> = (0..rows * cols)
+                    .map(|i| ((i.wrapping_mul(17 + seed) ^ (i / 31) ^ (seed * 29)) & 0xff) as u8)
+                    .collect();
+                let scales: Vec<u8> = (0..rows * groups)
+                    .flat_map(|g| ((0x3900u16 + ((g + seed) % 7) as u16 * 8) as u16).to_le_bytes())
+                    .collect();
+                let biases: Vec<u8> = (0..rows * groups)
+                    .flat_map(|g| ((0xbb00u16 + ((g + seed) % 5) as u16 * 8) as u16).to_le_bytes())
+                    .collect();
+                self.add_raw(&format!("{base}.weight"), "U32", &[rows, cols / 4], &codes);
+                self.add_raw(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
+                self.add_raw(&format!("{base}.biases"), "BF16", &[rows, groups], &biases);
+            }
+        }
+        let mut b = Builder { header: serde_json::Map::new(), bytes: Vec::new() };
+
+        let emb: Vec<f32> = (0..vocab * hidden)
+            .map(|i| {
+                let tok = i / hidden;
+                let c = i % hidden;
+                let sgn = if (tok * 5 + c) % 3 == 0 { -1.0 } else { 1.0 };
+                sgn * (((tok * 13 + c * 7) % 11 + 1) as f32) * 0.05
+            })
+            .collect();
+        b.add_f32("model.embed_tokens.weight", &[vocab, hidden], &emb);
+        b.add_q8("lm_head", vocab, hidden, 1);
+        b.add_f32("model.norm.weight", &[hidden], &vec![1.0; hidden]);
+        b.add_f32("model.wide_residual_readout.read_logit", &[3], &[0.1, -0.2, 0.3]);
+
+        let l = "model.layers.0";
+        for r in ["attention", "ffn"] {
+            for op in ["read", "write", "retention"] {
+                b.add_f32(&format!("{l}.{r}_wide_residual.{op}_logit"), &[3], &[0.05, -0.1, 0.15]);
+            }
+        }
+        b.add_f32(&format!("{l}.input_layernorm.weight"), &[hidden], &vec![1.0; hidden]);
+        b.add_f32(&format!("{l}.post_attention_layernorm.weight"), &[hidden], &vec![1.0; hidden]);
+        b.add_f32(&format!("{l}.mlp.shortcut_norm.weight"), &[hidden], &vec![1.0; hidden]);
+        b.add_f32(&format!("{l}.mlp.routed_expert_norm.weight"), &[latent], &vec![1.0; latent]);
+        b.add_f32(&format!("{l}.mlp.shortcut_wide_residual.read_logit"), &[3], &[0.0, 0.2, -0.1]);
+
+        b.add_q8(&format!("{l}.self_attn.qkv_proj"), (heads + 2) * dim, hidden, 2);
+        b.add_q8(&format!("{l}.self_attn.o_proj"), hidden, heads * dim, 3);
+        let gate_w: Vec<f32> = (0..experts * hidden)
+            .map(|i| {
+                let e = i / hidden;
+                let c = i % hidden;
+                ((((e * 37 + c * 11) % 19) as f32) - 9.0) * 0.01
+            })
+            .collect();
+        b.add_bf16(&format!("{l}.mlp.gate.weight"), &[experts, hidden], &gate_w);
+        b.add_f32(&format!("{l}.mlp.router_biases"), &[experts], &[0.02, -0.01, 0.03, -0.02, 0.01, 0.0, -0.03, 0.015]);
+        b.add_q8(&format!("{l}.mlp.routed_expert_down_proj"), latent, hidden, 4);
+        b.add_q8(&format!("{l}.mlp.routed_expert_up_proj"), hidden, latent, 5);
+        b.add_q8(&format!("{l}.mlp.shared_experts.w1"), dense_inter, hidden, 6);
+        b.add_q8(&format!("{l}.mlp.shared_experts.w2"), hidden, dense_inter, 7);
+
+        // Stacked 2-bit or 3-bit g64 BF16 routed experts: w1 [E, moe_inter, latent], w2 [E, latent, moe_inter].
+        for (pi, (name, rows, cols)) in [("w1", moe_inter, latent), ("w2", latent, moe_inter)].into_iter().enumerate() {
+            let base = format!("{l}.mlp.switch_mlp.{name}");
+            let row_words = (cols / 32) * expert_bits;
+            let row_bytes = row_words * 4;
+            let groups = cols / 64;
+            let mut codes = vec![0u8; experts * rows * row_bytes];
+            for e in 0..experts {
+                let seed = (e * 41 + pi * 19 + expert_bits * 7 + 5) as u8;
+                for (j, byte) in codes[e * rows * row_bytes..(e + 1) * rows * row_bytes].iter_mut().enumerate() {
+                    *byte = seed.wrapping_add((j.wrapping_mul(13) ^ (j / 17)) as u8);
+                }
+            }
+            let scales: Vec<u8> = (0..experts * rows * groups)
+                .flat_map(|g| ((0x3a40u16 + ((g + pi * 3) % 7) as u16 * 8) as u16).to_le_bytes())
+                .collect();
+            let biases: Vec<u8> = (0..experts * rows * groups)
+                .flat_map(|g| ((0xbc00u16 + ((g + pi * 5) % 5) as u16 * 8) as u16).to_le_bytes())
+                .collect();
+            b.add_raw(&format!("{base}.weight"), "U32", &[experts, rows, row_words], &codes);
+            b.add_raw(&format!("{base}.scales"), "BF16", &[experts, rows, groups], &scales);
+            b.add_raw(&format!("{base}.biases"), "BF16", &[experts, rows, groups], &biases);
+        }
+
+        f.shard("model.safetensors", Value::Object(b.header), &b.bytes);
+
+        let prompt: Vec<u32> = (0..36).map(|i| ((i * 3 + i / 5) % vocab) as u32).collect();
+
+        // 1) Independent pure host CPU oracle (shared_cache = 0 -> Engine::Cpu).
+        let cpu_ckpt = f.open().unwrap();
+        let mut cpu_dec = cpu_ckpt.decoder().unwrap();
+        let mut oracle_logits = Vec::new();
+        for &tok in &prompt {
+            oracle_logits = cpu_dec.step(tok).unwrap();
+        }
+        let oracle_step1 = cpu_dec.step(inferrax::greedy_token(&oracle_logits).unwrap()).unwrap();
+
+        // 2) GPU-resident single-token decode (m5_moe_w1_act{_u2} + m5_moe_w2_combine{_u2}).
+        let mut gpu_ckpt = f.open().unwrap();
+        gpu_ckpt.set_shared_cache_bytes(128 << 20);
+        gpu_ckpt.set_expert_cache_bytes(128 << 20).unwrap();
+        gpu_ckpt.preflight_expert_slab().unwrap();
+        let mut dec1 = gpu_ckpt.decoder().unwrap();
+        let mut gpu_logits = Vec::new();
+        for &tok in &prompt {
+            gpu_logits = dec1.step(tok).unwrap();
+        }
+        let err1 = gpu_logits.iter().zip(&oracle_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err1 < 1e-2, "Mistral 5 {expert_bits}-bit GPU single-token decode mismatch: err={err1}");
+        let gpu_step1 = dec1.step(inferrax::greedy_token(&gpu_logits).unwrap()).unwrap();
+        let err_s1 = gpu_step1.iter().zip(&oracle_step1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err_s1 < 1e-2, "Mistral 5 {expert_bits}-bit GPU step+1 mismatch: err={err_s1}");
+
+        // 3) GPU-resident grouped chunk decode (span=4 -> m5_moe_w1_act_grp{_u2} + m5_moe_w2_grp{_u2}).
+        let mut dec4 = gpu_ckpt.decoder().unwrap();
+        let mut grp_logits = Vec::new();
+        for chunk in prompt.chunks(4) {
+            let (&last, prefix) = chunk.split_last().unwrap();
+            if !prefix.is_empty() {
+                dec4.advance(prefix).unwrap();
+            }
+            grp_logits = dec4.step(last).unwrap();
+        }
+        let err4 = grp_logits.iter().zip(&oracle_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err4 < 1e-2, "Mistral 5 {expert_bits}-bit GPU grouped decode mismatch: err={err4}");
+
+        // 4) GPU-resident batched prefill (P=36 -> m5_prefill_moe_w1{_u2}_nax* + w2) + decode continuation.
+        let mut dec_pf = gpu_ckpt.decoder().unwrap();
+        dec_pf.advance(&prompt[..35]).unwrap();
+        let pf_logits = dec_pf.step(prompt[35]).unwrap();
+        let err_pf = pf_logits.iter().zip(&oracle_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err_pf < 2e-2, "Mistral 5 {expert_bits}-bit GPU batched prefill mismatch: err={err_pf}");
+        let pf_step1 = dec_pf.step(inferrax::greedy_token(&pf_logits).unwrap()).unwrap();
+        let err_pfs1 = pf_step1.iter().zip(&oracle_step1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err_pfs1 < 2e-2, "Mistral 5 {expert_bits}-bit GPU prefill continuation mismatch: err={err_pfs1}");
+    }
+}

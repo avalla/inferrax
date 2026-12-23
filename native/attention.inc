@@ -5,6 +5,52 @@ typedef struct {
     float eps, theta, offset;
 } AttentionShape;
 
+typedef struct {
+    uint32_t n_heads, head_dim, compress_ratio, block_topk;
+} QsaShape;
+
+typedef struct {
+    uint32_t pos0, span, score_stride, max_blocks;
+    uint32_t tok_first, pad0, pad1, pad2;
+} QsaRunParams;
+
+static id<MTLBuffer> qsa_grow_batched(EmlxLinear *linear, id<MTLCommandBuffer> command,
+                                      id<MTLBlitCommandEncoder> __strong *blit_ref,
+                                      id<MTLBuffer> old, size_t min_bytes, size_t initial_bytes) {
+    if (old && old.length >= min_bytes) return old;
+    size_t bytes = MAX(min_bytes, old ? old.length * 2 : initial_bytes);
+    if (bytes > command.device.maxBufferLength) return nil;
+    id<MTLBuffer> memory = pool_take(linear, bytes);
+    if (!memory) return nil;
+    if (old) {
+        if (!*blit_ref) {
+            *blit_ref = [command blitCommandEncoder];
+            if (!*blit_ref) return nil;
+        }
+        [*blit_ref copyFromBuffer:old sourceOffset:0 toBuffer:memory destinationOffset:0 size:old.length];
+    }
+    return memory;
+}
+
+static bool qsa_ensure_scratch(EmlxLinear *linear, size_t score_bytes, size_t sel_bytes) {
+    id<MTLDevice> dev = linear->queue.device;
+    if (score_bytes > 0 && (!linear->qsa_scores || linear->qsa_scores.length < score_bytes)) {
+        size_t alloc = MAX(score_bytes, (size_t)(256u * 1024u));
+        if (alloc > dev.maxBufferLength) return false;
+        if (linear->qsa_scores) mtl4_untrack_buffer(linear->qsa_scores);
+        linear->qsa_scores = [dev newBufferWithLength:alloc options:MTLResourceStorageModePrivate];
+        if (!linear->qsa_scores) return false;
+    }
+    if (sel_bytes > 0 && (!linear->qsa_sel_blocks || linear->qsa_sel_blocks.length < sel_bytes)) {
+        size_t alloc = MAX(sel_bytes, (size_t)(64u * 1024u));
+        if (alloc > dev.maxBufferLength) return false;
+        if (linear->qsa_sel_blocks) mtl4_untrack_buffer(linear->qsa_sel_blocks);
+        linear->qsa_sel_blocks = [dev newBufferWithLength:alloc options:MTLResourceStorageModePrivate];
+        if (!linear->qsa_sel_blocks) return false;
+    }
+    return true;
+}
+
 // One retained private allocation per layer per decoder. Grow interleaved KV
 // or zero-fill fresh Delta state into a shared blit encoder so fresh requests
 // never split compute encoders per layer.
@@ -77,6 +123,25 @@ static id<MTLBuffer> ple_memory_mtl4(EmlxLinear *linear, EmlxMtl4State *m4,
     *did_blit = true;
     return memory;
 }
+
+API_AVAILABLE(macos(26.0))
+static id<MTLBuffer> qsa_grow_mtl4(EmlxLinear *linear, EmlxMtl4State *m4,
+                                   id<MTL4ComputeCommandEncoder> enc4,
+                                   bool *did_blit, id<MTLBuffer> old,
+                                   size_t min_bytes, size_t initial_bytes) {
+    if (old && old.length >= min_bytes) return old;
+    size_t bytes = MAX(min_bytes, old ? old.length * 2 : initial_bytes);
+    if (bytes > linear->queue.device.maxBufferLength) return nil;
+    id<MTLBuffer> memory = pool_take(linear, bytes);
+    if (!memory) return nil;
+    if (old) {
+        (void)mtl4_ensure_resident(m4, memory);
+        (void)mtl4_ensure_resident(m4, old);
+        [enc4 copyFromBuffer:old sourceOffset:0 toBuffer:memory destinationOffset:0 size:old.length];
+        *did_blit = true;
+    }
+    return memory;
+}
 #endif
 
 static void dispatch(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder, unsigned kernel, size_t groups) {
@@ -117,6 +182,9 @@ typedef struct {
     CachedExperts *cache;
     float *capture;
     const PleLayer *ple;
+    QsaShape qsa;
+    void **qsa_raw_states[8];
+    void **qsa_block_states[8];
 } AttentionLayer;
 
 typedef struct {
@@ -175,6 +243,8 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
         size_t span = count / sequences;
         id<MTLBuffer> memories[MaxDepth][8] = {{nil}};
         id<MTLBuffer> ple_memories[MaxDepth][8] = {{nil}};
+        id<MTLBuffer> qsa_raw_mems[MaxDepth][8] = {{nil}};
+        id<MTLBuffer> qsa_blk_mems[MaxDepth][8] = {{nil}};
         LayerOutput pending[MaxDepth] = {0};
         id<MTLCommandBuffer> issued[MaxDepth] = {nil};
         size_t inFlight = 0;
@@ -193,11 +263,15 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
             RoutePlan route;
             ExpertPlan experts;
             uint32_t gqa_splits;
+            uint32_t qsa_score_stride;
+            bool has_qsa, use_qsa_sparse;
             bool fused_gqa512, fused_gqa_flash, fused_gqa_split, fused_gqa, fits, defer_combine;
         } LayerPlan;
         LayerPlan plans[MaxDepth];
         size_t n_plan = 0;
         size_t streams0 = 0;
+        size_t max_qsa_score_bytes = 0;
+        size_t max_qsa_sel_bytes = 0;
         // Pass 1: pure CPU planning for all layers that fit in staging.
         for (size_t layer = 0; layer < depth; ++layer) {
             const AttentionLayer *item = &layers[layer];
@@ -213,9 +287,12 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
             AttentionShape s = *shape;
             s.pos += (uint32_t)span - 1;
             size_t last = s.conv ? 4 : 3;
+            bool has_qsa = !s.conv && item->qsa.block_topk > 0u && item->qsa.compress_ratio > 0u;
+            bool use_qsa_sparse = has_qsa && (((s.pos + 1u) / item->qsa.compress_ratio) > item->qsa.block_topk);
+            size_t plan_end = has_qsa ? 4 : last;
             size_t top = linear->staging.length, aux = 0, scores = 0, invalid = 0;
             Slice slices[5] = {0};
-            for (size_t i = 0; i <= last; ++i) {
+            for (size_t i = 0; i <= plan_end; ++i) {
                 if (chain) {
                     if (!scratch_projection(&jobs[i], count, &top, &slices[i])) goto end_plan;
                     continue;
@@ -229,24 +306,33 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
             }
             size_t limit = MIN(liveLimit, top);
             size_t capture = 0;
-            bool fused_gqa512 = !s.conv && s.dk <= 256 && (s.pos + 1) <= 512 &&
+            bool fused_gqa512 = !use_qsa_sparse && !s.conv && s.dk <= 256 && (s.pos + 1) <= 512 &&
                 s.heads % 2 == 0 && (s.heads / s.nk) % 2 == 0 &&
                 linear->pipelines[GqaFused512].maxTotalThreadsPerThreadgroup >= 256;
-            bool fused_gqa2048 = !fused_gqa512 && !s.conv && s.dk <= 256 && (s.pos + 1) <= 2048 &&
+            bool fused_gqa2048 = !use_qsa_sparse && !fused_gqa512 && !s.conv && s.dk <= 256 && (s.pos + 1) <= 2048 &&
                 linear->pipelines[GqaFused].maxTotalThreadsPerThreadgroup >= 256;
-            bool fused_gqa_flash = !fused_gqa512 && !fused_gqa2048 && !s.conv && s.dk <= 256 &&
+            bool fused_gqa_flash = !use_qsa_sparse && !fused_gqa512 && !fused_gqa2048 && !s.conv && s.dk <= 256 &&
                 linear->pipelines[GqaFlash].maxTotalThreadsPerThreadgroup >= 256;
-            bool fused_gqa_split = fused_gqa_flash && s.dk % 4 == 0 && s.heads % s.nk == 0 && (s.heads / s.nk) <= 8 &&
+            bool fused_gqa_split = !use_qsa_sparse && fused_gqa_flash && s.dk % 4 == 0 && s.heads % s.nk == 0 && (s.heads / s.nk) <= 8 &&
                 linear->pipelines[GqaFlashSplit].maxTotalThreadsPerThreadgroup >= 256 &&
                 linear->pipelines[GqaFlashReduce].maxTotalThreadsPerThreadgroup >= 256;
             bool fused_gqa = fused_gqa512 || fused_gqa2048 || fused_gqa_flash;
             if (!region(&cursor, 1, sizeof(uint32_t), limit, &invalid) ||
                 (!item->weights_buf && !region(&cursor, weight_count, sizeof(float), limit, &aux)) ||
-                (!s.conv && !fused_gqa && !region(&cursor, s.heads * (s.pos + 1), count * sizeof(float), limit, &scores)) ||
+                (!s.conv && !use_qsa_sparse && !fused_gqa && !region(&cursor, s.heads * (s.pos + 1), count * sizeof(float), limit, &scores)) ||
                 (chain && item->capture && !region(&cursor, count * jobs[0].layout.cols, sizeof(float), limit, &capture))) {
                 if (chain) break;
                 report(error, capacity, @"Attention scratch exceeds staging capacity");
                 goto failed;
+            }
+            uint32_t qsa_score_stride = 0u;
+            if (use_qsa_sparse) {
+                uint32_t max_blk = (s.pos + 1u) / item->qsa.compress_ratio;
+                qsa_score_stride = ((max_blk + 15u) / 16u) * 16u;
+                size_t sb = count * (size_t)qsa_score_stride * sizeof(float);
+                size_t selb = count * (size_t)item->qsa.block_topk * sizeof(uint32_t);
+                if (sb > max_qsa_score_bytes) max_qsa_score_bytes = sb;
+                if (selb > max_qsa_sel_bytes) max_qsa_sel_bytes = selb;
             }
             uint32_t gqa_splits = 16u;
             if (fused_gqa_split) {
@@ -300,6 +386,9 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
             plans[n_plan].route = route;
             plans[n_plan].experts = experts;
             plans[n_plan].gqa_splits = gqa_splits;
+            plans[n_plan].qsa_score_stride = qsa_score_stride;
+            plans[n_plan].has_qsa = has_qsa;
+            plans[n_plan].use_qsa_sparse = use_qsa_sparse;
             plans[n_plan].fused_gqa512 = fused_gqa512;
             plans[n_plan].fused_gqa_flash = fused_gqa_flash;
             plans[n_plan].fused_gqa_split = fused_gqa_split;
@@ -336,6 +425,11 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
             *advanced = 0;
             return true;
         }
+        if ((max_qsa_score_bytes || max_qsa_sel_bytes) &&
+            !qsa_ensure_scratch(linear, max_qsa_score_bytes, max_qsa_sel_bytes)) {
+            report(error, capacity, @"Could not allocate private QSA scratch buffers");
+            goto failed;
+        }
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
         if (use_mtl4) {
             if (@available(macOS 26.0, *)) {
@@ -365,6 +459,20 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
                             ple_memories[layer][r] = ple_memory_mtl4(linear, m4, enc4, &did_blit, old_ple, ple_bytes);
                             if (!ple_memories[layer][r]) {
                                 report(error, capacity, @"Could not allocate private Metal PLE state");
+                                goto failed;
+                            }
+                        }
+                        if (plans[layer].has_qsa) {
+                            size_t d = item->qsa.head_dim;
+                            size_t raw_need = (size_t)(s.pos + 1u) * d * sizeof(uint16_t);
+                            size_t blk_count = MAX((size_t)(s.pos + 1u) / item->qsa.compress_ratio, (size_t)1u);
+                            size_t blk_need = blk_count * d * sizeof(uint16_t);
+                            id<MTLBuffer> old_raw = (__bridge id<MTLBuffer>)*item->qsa_raw_states[r];
+                            id<MTLBuffer> old_blk = (__bridge id<MTLBuffer>)*item->qsa_block_states[r];
+                            qsa_raw_mems[layer][r] = qsa_grow_mtl4(linear, m4, enc4, &did_blit, old_raw, raw_need, 256u * d * sizeof(uint16_t));
+                            qsa_blk_mems[layer][r] = qsa_grow_mtl4(linear, m4, enc4, &did_blit, old_blk, blk_need, 64u * d * sizeof(uint16_t));
+                            if (!qsa_raw_mems[layer][r] || !qsa_blk_mems[layer][r]) {
+                                report(error, capacity, @"Could not allocate private Metal QSA state");
                                 goto failed;
                             }
                         }
@@ -405,6 +513,21 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
                             goto failed;
                         }
                     }
+                    if (plans[layer].has_qsa) {
+                        size_t d = item->qsa.head_dim;
+                        size_t raw_need = (size_t)(s.pos + 1u) * d * sizeof(uint16_t);
+                        size_t blk_count = MAX((size_t)(s.pos + 1u) / item->qsa.compress_ratio, (size_t)1u);
+                        size_t blk_need = blk_count * d * sizeof(uint16_t);
+                        id<MTLBuffer> old_raw = (__bridge id<MTLBuffer>)*item->qsa_raw_states[r];
+                        id<MTLBuffer> old_blk = (__bridge id<MTLBuffer>)*item->qsa_block_states[r];
+                        qsa_raw_mems[layer][r] = qsa_grow_batched(linear, command, &blit, old_raw, raw_need, 256u * d * sizeof(uint16_t));
+                        qsa_blk_mems[layer][r] = qsa_grow_batched(linear, command, &blit, old_blk, blk_need, 64u * d * sizeof(uint16_t));
+                        if (!qsa_raw_mems[layer][r] || !qsa_blk_mems[layer][r]) {
+                            if (blit) [blit endEncoding];
+                            report(error, capacity, @"Could not allocate private Metal QSA state");
+                            goto failed;
+                        }
+                    }
                 }
             }
             if (blit) [blit endEncoding];
@@ -431,6 +554,9 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
         RoutePlan route = plans[layer].route;
         ExpertPlan experts = plans[layer].experts;
         uint32_t gqa_splits = plans[layer].gqa_splits;
+        uint32_t qsa_score_stride = plans[layer].qsa_score_stride;
+        bool has_qsa = plans[layer].has_qsa;
+        bool use_qsa_sparse = plans[layer].use_qsa_sparse;
         bool fused_gqa512 = plans[layer].fused_gqa512;
         bool fused_gqa_flash = plans[layer].fused_gqa_flash;
         bool fused_gqa_split = plans[layer].fused_gqa_split;
@@ -532,8 +658,55 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
                 project(linear, encoder, &jobs[i], slices[i], 0, jobs[i].rows, count);
             }
         }
+        if (has_qsa) {
+            slices[4].input = slices[0].input;
+            project(linear, encoder, &jobs[4], slices[4], 0, jobs[4].rows, count);
+        }
         if (prof) prof_stage(prof, command, &encoder, s.conv ? ProfDeltaAttn : ProfGqaAttn);
         else staging_barrier(linear, encoder);
+        if (has_qsa) {
+            QsaShape qsa = item->qsa;
+            uint32_t b_start = shape->pos / qsa.compress_ratio;
+            uint32_t b_end = (shape->pos + (uint32_t)span) / qsa.compress_ratio;
+            uint32_t n_blocks = b_end > b_start ? (b_end - b_start) : 0u;
+            [encoder setComputePipelineState:linear->pipelines[QsaPrepareQk]];
+            [encoder setBytes:shape length:sizeof(*shape) atIndex:0];
+            [encoder setBytes:&qsa length:sizeof(qsa) atIndex:1];
+            [encoder setBuffer:weightsBuf offset:weightsOff atIndex:3];
+            [encoder setBuffer:linear->staging offset:stop atIndex:6];
+            [encoder setBuffer:linear->staging offset:invalid atIndex:7];
+            for (size_t r = 0; r < sequences; ++r) {
+                size_t t = r * span;
+                QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, b_end, (uint32_t)t, 0u, 0u, 0u};
+                [encoder setBytes:&qp length:sizeof(qp) atIndex:2];
+                [encoder setBuffer:linear->staging offset:slices[4].result + t * jobs[4].rows * sizeof(float) atIndex:4];
+                [encoder setBuffer:qsa_raw_mems[layer][r] offset:0 atIndex:5];
+                [encoder dispatchThreadgroups:MTLSizeMake(qsa.n_heads + 1u, span, 1)
+                    threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+            }
+            if (encoder.dispatchType != MTLDispatchTypeSerial) {
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            if (n_blocks > 0u) {
+                [encoder setComputePipelineState:linear->pipelines[QsaPoolBlocks]];
+                [encoder setBytes:shape length:sizeof(*shape) atIndex:0];
+                [encoder setBytes:&qsa length:sizeof(qsa) atIndex:1];
+                [encoder setBuffer:weightsBuf offset:weightsOff atIndex:3];
+                [encoder setBuffer:linear->staging offset:stop atIndex:6];
+                for (size_t r = 0; r < sequences; ++r) {
+                    size_t t = r * span;
+                    QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, b_end, (uint32_t)t, 0u, 0u, 0u};
+                    [encoder setBytes:&qp length:sizeof(qp) atIndex:2];
+                    [encoder setBuffer:qsa_raw_mems[layer][r] offset:0 atIndex:4];
+                    [encoder setBuffer:qsa_blk_mems[layer][r] offset:0 atIndex:5];
+                    [encoder dispatchThreadgroups:MTLSizeMake(n_blocks, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+                }
+                if (encoder.dispatchType != MTLDispatchTypeSerial) {
+                    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+            }
+        }
         for (size_t i = 0; i < last; ++i) {
             [encoder setBuffer:linear->staging offset:slices[i].result atIndex:3 + i];
         }
@@ -579,7 +752,78 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
         size_t gqa_tok_tile = span == 1 ? 1u
                             : (span == 2 || (span == 4 && !gqa_h16)) ? 2u
                             : (span == 3 || span == 5 || span == 6) ? 3u : 4u;
-        for (unsigned stage = 0; stage < stages; ++stage) {
+        if (use_qsa_sparse) {
+            // Stage 0: GqaPrepare (Q/K norm + RoPE + append KV)
+            [encoder setComputePipelineState:linear->pipelines[GqaPrepare]];
+            for (size_t t = 0; t < count; t += span) {
+                size_t r = t / span;
+                uint32_t window[] = {(uint32_t)span, (uint32_t)t, 0u, 0u, 0u, 0u};
+                [encoder setBytes:window length:sizeof(window) atIndex:10];
+                [encoder setBuffer:memories[layer][r] offset:0 atIndex:1];
+                if (sequences > 1) {
+                    for (size_t i = 0; i < last; ++i)
+                        [encoder setBufferOffset:slices[i].result + t * jobs[i].rows * sizeof(float) atIndex:3 + i];
+                }
+                [encoder dispatchThreadgroups:gqa[0] threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+            }
+            if (encoder.dispatchType != MTLDispatchTypeSerial) {
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            QsaShape qsa = item->qsa;
+            uint32_t max_blk = (s.pos + 1u) / qsa.compress_ratio;
+            // Stage 1: QsaScoreBlocks
+            [encoder setComputePipelineState:linear->pipelines[QsaScoreBlocks]];
+            [encoder setBytes:&qsa length:sizeof(qsa) atIndex:0];
+            [encoder setBuffer:linear->staging offset:stop atIndex:5];
+            for (size_t r = 0; r < sequences; ++r) {
+                size_t t = r * span;
+                QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, max_blk, (uint32_t)t, 0u, 0u, 0u};
+                [encoder setBytes:&qp length:sizeof(qp) atIndex:1];
+                [encoder setBuffer:linear->staging offset:slices[4].result + t * jobs[4].rows * sizeof(float) atIndex:2];
+                [encoder setBuffer:qsa_blk_mems[layer][r] offset:0 atIndex:3];
+                [encoder setBuffer:linear->qsa_scores offset:t * (size_t)qsa_score_stride * sizeof(float) atIndex:4];
+                [encoder dispatchThreadgroups:MTLSizeMake((max_blk + 3u) / 4u, span, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            if (encoder.dispatchType != MTLDispatchTypeSerial) {
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            // Stage 2: QsaTopkBlocks
+            [encoder setComputePipelineState:linear->pipelines[QsaTopkBlocks]];
+            [encoder setBytes:&qsa length:sizeof(qsa) atIndex:0];
+            [encoder setBuffer:linear->staging offset:stop atIndex:4];
+            for (size_t r = 0; r < sequences; ++r) {
+                size_t t = r * span;
+                QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, max_blk, (uint32_t)t, 0u, 0u, 0u};
+                [encoder setBytes:&qp length:sizeof(qp) atIndex:1];
+                [encoder setBuffer:linear->qsa_scores offset:t * (size_t)qsa_score_stride * sizeof(float) atIndex:2];
+                [encoder setBuffer:linear->qsa_sel_blocks offset:t * (size_t)qsa.block_topk * sizeof(uint32_t) atIndex:3];
+                [encoder dispatchThreadgroups:MTLSizeMake(span, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            if (encoder.dispatchType != MTLDispatchTypeSerial) {
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            // Stage 3: GqaQsaSparseAttn
+            [encoder setComputePipelineState:linear->pipelines[GqaQsaSparseAttn]];
+            [encoder setBytes:shape length:sizeof(*shape) atIndex:0];
+            [encoder setBytes:&qsa length:sizeof(qsa) atIndex:1];
+            [encoder setBuffer:linear->staging offset:stop atIndex:7];
+            for (size_t r = 0; r < sequences; ++r) {
+                size_t t = r * span;
+                QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, max_blk, (uint32_t)t, 0u, 0u, 0u};
+                [encoder setBytes:&qp length:sizeof(qp) atIndex:2];
+                [encoder setBuffer:memories[layer][r] offset:0 atIndex:3];
+                [encoder setBuffer:linear->staging offset:slices[0].result + t * jobs[0].rows * sizeof(float) atIndex:4];
+                [encoder setBuffer:linear->qsa_sel_blocks offset:t * (size_t)qsa.block_topk * sizeof(uint32_t) atIndex:5];
+                [encoder setBuffer:linear->staging offset:slices[last].input + t * jobs[last].layout.cols * sizeof(float) atIndex:6];
+                [encoder dispatchThreadgroups:MTLSizeMake(s.heads, span, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            if (encoder.dispatchType != MTLDispatchTypeSerial) {
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+        } else for (unsigned stage = 0; stage < stages; ++stage) {
             unsigned kernel = fused_gqa_all     ? GqaAll1
                             : fused_gqa_split   ? (stage == 0 ? GqaPrepare : (stage == 1 ? gqa_split_kernel : GqaFlashReduce))
                             : fused_gqa         ? (stage == 0 ? GqaPrepare : (fused_gqa512 ? GqaFused512 : fused_gqa_flash ? GqaFlash : GqaFused))
@@ -840,6 +1084,24 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
                         mtl4_untrack_buffer(old_p);
                     }
                     *pstate = (__bridge_retained void *)ple_memories[i][r];
+                }
+            }
+            if (plans[i].has_qsa) {
+                void **rstate = layers[i].qsa_raw_states[r];
+                if (qsa_raw_mems[i][r] != (__bridge id<MTLBuffer>)*rstate) {
+                    if (*rstate) {
+                        id<MTLBuffer> old_r = (__bridge_transfer id<MTLBuffer>)*rstate;
+                        mtl4_untrack_buffer(old_r);
+                    }
+                    *rstate = (__bridge_retained void *)qsa_raw_mems[i][r];
+                }
+                void **bstate = layers[i].qsa_block_states[r];
+                if (qsa_blk_mems[i][r] != (__bridge id<MTLBuffer>)*bstate) {
+                    if (*bstate) {
+                        id<MTLBuffer> old_b = (__bridge_transfer id<MTLBuffer>)*bstate;
+                        mtl4_untrack_buffer(old_b);
+                    }
+                    *bstate = (__bridge_retained void *)qsa_blk_mems[i][r];
                 }
             }
         }

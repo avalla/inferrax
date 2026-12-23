@@ -1700,6 +1700,9 @@ impl Server {
                     model.set_act_quant(cfg_for_thread.act_quant);
                     model.set_shared_cache_bytes(shared_budget);
                     model.set_expert_cache_bytes(cfg_for_thread.expert_cache_bytes)?;
+                    if model_type == "mistral_large5" {
+                        model.preflight_expert_slab()?;
+                    }
                     model.set_kv_fp16(cfg_for_thread.kv_fp16);
                     let eos_ids = model.eos_ids().to_vec();
                     let chat_tok =

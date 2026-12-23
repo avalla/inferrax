@@ -1647,3 +1647,221 @@ fn qwen4_batched_prefill_oq4e_8bit_g128_and_unsloth_5bit_down_match_serial() {
         );
     }
 }
+
+#[test]
+fn qwen4_sparse_qsa_matches_host_oracle_across_decode_and_batched_prefill() {
+    let f = Fixture::build(false, true);
+    let mut cfg: Value = serde_json::from_slice(&fs::read(f.0.join("config.json")).unwrap()).unwrap();
+    let t = &mut cfg["text_config"];
+    t["hidden_size"] = json!(2048);
+    t["num_attention_heads"] = json!(4);
+    t["num_key_value_heads"] = json!(2);
+    t["head_dim"] = json!(64);
+    t["num_experts"] = json!(256);
+    t["num_experts_per_tok"] = json!(2);
+    t["num_hidden_layers"] = json!(1);
+    t["indexer_n_heads"] = json!(4);
+    t["indexer_kv_heads"] = json!(1);
+    t["indexer_head_dim"] = json!(128);
+    t["indexer_budget"] = json!(16);
+    t["indexer_compress_ratio"] = json!(4);
+    t["max_position_embeddings"] = json!(128);
+    t["layer_types"] = json!(["indexed_attention"]);
+    t["rope_parameters"] = json!({"rope_theta": 10000.0, "partial_rotary_factor": 1.0});
+    cfg["quantization"] = json!({"bits": 4, "group_size": 64, "mode": "affine"});
+    fs::write(f.0.join("config.json"), cfg.to_string()).unwrap();
+
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    let mut add = |name: &str, dtype: &str, shape: &[usize], bytes: &[u8]| {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(
+            format!("language_model.{name}"),
+            json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
+        );
+    };
+    let add_f32 = |add: &mut dyn FnMut(&str, &str, &[usize], &[u8]), name: &str, shape: &[usize], vals: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), vals.len(), "{name}");
+        let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+        add(name, "F32", shape, &bytes);
+    };
+
+    let mut emb = Vec::with_capacity(4 * 2048);
+    for tok in 0..4usize {
+        for c in 0..2048usize {
+            let sgn = if ((tok * 5 + c) % 3) == 0 { -1.0 } else { 1.0 };
+            emb.push(sgn * (((tok * 19 + c * 7) % 13 + 1) as f32) * 0.04);
+        }
+    }
+    add_f32(&mut add, "model.embed_tokens.weight", &[4, 2048], &emb);
+    add_f32(&mut add, "lm_head.weight", &[4, 2048], &emb);
+
+    let layer = "model.layers.0";
+    for base in [
+        "model.layers.0.attn_hyper_connection",
+        "model.layers.0.mlp_hyper_connection",
+        "model.hyper_connection_mixer",
+    ] {
+        add_f32(&mut add, &format!("{base}.hc_norm.weight"), &[8192], &[0.0; 8192]);
+        let down: Vec<f32> = (0..64 * 8192).map(|i| (((i * 7) % 11) as f32 - 5.0) * 0.0002).collect();
+        let up: Vec<f32> = (0..8192 * 64).map(|i| (((i * 5) % 9) as f32 - 4.0) * 0.0005).collect();
+        add_f32(&mut add, &format!("{base}.input_mix_weight_down.weight"), &[64, 8192], &down);
+        add_f32(&mut add, &format!("{base}.input_mix_weight_up.weight"), &[8192, 64], &up);
+        if base != "model.hyper_connection_mixer" {
+            add_f32(&mut add, &format!("{base}.block_inject_weight.weight"), &[4, 8192], &[0.0003; 32768]);
+        }
+    }
+    for name in ["q", "k"] {
+        add_f32(&mut add, &format!("{layer}.self_attn.{name}_norm.weight"), &[64], &[0.0; 64]);
+    }
+    for (name, rows, cols) in [("q", 512, 2048), ("k", 128, 2048), ("v", 128, 2048), ("o", 2048, 256)] {
+        let vals: Vec<f32> = (0..rows * cols).map(|i| (((i * 13) % 17) as f32 - 8.0) * 0.002).collect();
+        add_f32(&mut add, &format!("{layer}.self_attn.{name}_proj.weight"), &[rows, cols], &vals);
+    }
+    // QSA indexer weights: (4 + 1) * 128 = 640 rows x 2048 cols, plus q/k layernorm weights (zero-centered).
+    let idx_w: Vec<f32> = (0..640 * 2048)
+        .map(|i| ((((i * 29 + i / 17) % 23) as f32) - 11.0) * 0.003)
+        .collect();
+    add_f32(&mut add, &format!("{layer}.self_attn.indexer.index_qk_proj.weight"), &[640, 2048], &idx_w);
+    let qnw: Vec<f32> = (0..128).map(|i| (i as f32 - 64.0) * 0.002).collect();
+    let knw: Vec<f32> = (0..128).map(|i| (64.0 - i as f32) * 0.002).collect();
+    add_f32(&mut add, &format!("{layer}.self_attn.indexer.q_layernorm.weight"), &[128], &qnw);
+    add_f32(&mut add, &format!("{layer}.self_attn.indexer.k_layernorm.weight"), &[128], &knw);
+
+    let router: Vec<f32> = (0..256 * 2048)
+        .map(|i| ((((i / 2048 * 31 + (i % 2048) * 7) % 19) as f32) - 9.0) * 0.002)
+        .collect();
+    add_f32(&mut add, &format!("{layer}.mlp.gate.weight"), &[256, 2048], &router);
+    add_f32(&mut add, &format!("{layer}.mlp.shared_expert_gate.weight"), &[1, 2048], &[0.002; 2048]);
+
+    let hidden = 128usize;
+    for (pi, (name, rows, cols)) in [("gate", hidden, 2048usize), ("up", hidden, 2048), ("down", 2048, hidden)].into_iter().enumerate() {
+        let base = format!("{layer}.mlp.shared_expert.{name}_proj");
+        let row_words = cols / 8;
+        let codes: Vec<u8> = (0..rows * row_words * 4).map(|i| (i * 17 + i / 29 + pi * 31) as u8).collect();
+        let groups = cols / 64;
+        let scales = 0x3a80_u16.to_le_bytes().repeat(rows * groups);
+        let biases = 0xbc40_u16.to_le_bytes().repeat(rows * groups);
+        add(&format!("{base}.weight"), "U32", &[rows, row_words], &codes);
+        add(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
+        add(&format!("{base}.biases"), "BF16", &[rows, groups], &biases);
+    }
+    for (pi, (name, rows, cols)) in [("gate", hidden, 2048usize), ("up", hidden, 2048), ("down", 2048, hidden)].into_iter().enumerate() {
+        let base = format!("{layer}.mlp.switch_mlp.{name}_proj");
+        let row_words = cols / 8;
+        let row_bytes = row_words * 4;
+        let groups = cols / 64;
+        let mut codes = vec![0u8; 256 * rows * row_bytes];
+        for e in 0..256usize {
+            let seed = (e * 29 + pi * 41 + 3) as u8;
+            for (j, b) in codes[e * rows * row_bytes..(e + 1) * rows * row_bytes].iter_mut().enumerate() {
+                *b = seed.wrapping_add((j * 11 + j / 23) as u8);
+            }
+        }
+        let scales = 0x3a80_u16.to_le_bytes().repeat(256 * rows * groups);
+        let biases = 0xbc40_u16.to_le_bytes().repeat(256 * rows * groups);
+        add(&format!("{base}.weight"), "U32", &[256, rows, row_words], &codes);
+        add(&format!("{base}.scales"), "BF16", &[256, rows, groups], &scales);
+        add(&format!("{base}.biases"), "BF16", &[256, rows, groups], &biases);
+    }
+
+    // Add zero bias tensors so a second config with `attention_bias: true` executes the
+    // independent host CPU QSA oracle in `src/qwen.rs` on the exact same weights.
+    for (name, len) in [("q", 512), ("k", 128), ("v", 128), ("o", 2048)] {
+        add_f32(&mut add, &format!("{layer}.self_attn.{name}_proj.bias"), &[len], &vec![0.0; len]);
+    }
+
+    let mut hdr = Value::Object(header).to_string();
+    while !hdr.len().is_multiple_of(8) { hdr.push(' '); }
+    let mut st_bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+    st_bytes.extend_from_slice(hdr.as_bytes());
+    st_bytes.extend_from_slice(&data);
+    fs::write(f.0.join("model.safetensors"), &st_bytes).unwrap();
+
+    // 67 tokens = 4x past the 16-token QSA sparse boundary, ending on partial tail length 3!
+    let prompt: Vec<u32> = (0..67).map(|i| ((i * 5 + i / 3 + (i % 7)) % 4) as u32).collect();
+
+    // 1) Pure host CPU QSA oracle (attention_bias: true bypasses resident GPU attention).
+    let oracle_dir = f.0.with_extension("oracle");
+    fs::create_dir_all(&oracle_dir).unwrap();
+    let mut oracle_cfg = cfg.clone();
+    oracle_cfg["text_config"]["attention_bias"] = json!(true);
+    fs::write(oracle_dir.join("config.json"), oracle_cfg.to_string()).unwrap();
+    for entry in fs::read_dir(&f.0).unwrap() {
+        let p = entry.unwrap().path();
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if name != "config.json" && name != "model.safetensors" {
+                let _ = fs::copy(&p, oracle_dir.join(name));
+            }
+        }
+    }
+    fs::write(oracle_dir.join("model.safetensors"), &st_bytes).unwrap();
+    let oracle_ckpt = unsafe { Checkpoint::open(&oracle_dir) }.unwrap();
+    let mut oracle_dec = oracle_ckpt.decoder().unwrap();
+    let oracle_logits_prompt = serial_prompt(&mut oracle_dec, &prompt);
+    let mut oracle_tokens = Vec::new();
+    let mut oracle_logits = vec![oracle_logits_prompt];
+    for step in 0..8 {
+        let tok = greedy_token(oracle_logits.last().unwrap()).unwrap();
+        oracle_tokens.push(tok);
+        if step + 1 < 8 {
+            oracle_logits.push(oracle_dec.step(tok).unwrap());
+        }
+    }
+    let _ = fs::remove_dir_all(&oracle_dir);
+
+    // 2) Resident GPU QSA decode (step-by-step via Decoder, both FP32 KV and FP16 KV).
+    for kv_fp16 in [false, true] {
+        let mut ckpt = f.open();
+        ckpt.set_kv_fp16(kv_fp16);
+        ckpt.set_shared_cache_bytes(256 << 20);
+        ckpt.set_expert_cache_bytes(256 << 20).unwrap();
+        let mut dec = ckpt.decoder().unwrap();
+        let mut cur_logits = serial_prompt(&mut dec, &prompt);
+        let max_err = cur_logits.iter().zip(&oracle_logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_err < 2e-2,
+            "GPU QSA decode prompt logit mismatch (kv_fp16={kv_fp16}): max_err={max_err}, got={cur_logits:?}, want={:?}",
+            oracle_logits[0]
+        );
+        for step in 0..8 {
+            let tok = greedy_token(&cur_logits).unwrap();
+            assert_eq!(tok, oracle_tokens[step], "GPU QSA decode token mismatch at step {step} (kv_fp16={kv_fp16})");
+            if step + 1 < 8 {
+                cur_logits = dec.step(tok).unwrap();
+                let err = cur_logits.iter().zip(&oracle_logits[step + 1]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(err < 2e-2, "GPU QSA decode step {step} logit mismatch (kv_fp16={kv_fp16}): err={err}");
+            }
+        }
+    }
+
+    // 3) Layer-major batched GPU QSA prefill + decode continuation (FP16 KV & FP32 KV).
+    for kv_fp16 in [false, true] {
+        let mut warm = f.open();
+        warm.set_kv_fp16(kv_fp16);
+        warm.set_shared_cache_bytes(256 << 20);
+        warm.set_expert_cache_bytes(256 << 20).unwrap();
+        let before_waits = warm.metal_waits();
+        let mut sched = Scheduler::new(&warm, 1, 128).unwrap();
+        sched.submit("qsa", prompt.clone(), 8).unwrap();
+        let evs = drain(&mut sched);
+        let prefill_waits = warm.metal_waits() - before_waits;
+        assert_sequence(&evs, "qsa", &oracle_tokens);
+        assert!(
+            prefill_waits <= 45,
+            "expected batched GPU QSA prefill (<= 45 waits, kv_fp16={kv_fp16}), got {prefill_waits}"
+        );
+    }
+
+    // 4) Multi-sequence concurrent batched GPU QSA decoding (2 sequences past sparse boundary).
+    let mut warm2 = f.open();
+    warm2.set_shared_cache_bytes(256 << 20);
+    warm2.set_expert_cache_bytes(256 << 20).unwrap();
+    let mut sched2 = Scheduler::new(&warm2, 2, 128).unwrap();
+    sched2.submit("seq_a", prompt.clone(), 8).unwrap();
+    sched2.submit("seq_b", prompt.clone(), 8).unwrap();
+    let evs2 = drain(&mut sched2);
+    assert_sequence(&evs2, "seq_a", &oracle_tokens);
+    assert_sequence(&evs2, "seq_b", &oracle_tokens);
+}

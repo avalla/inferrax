@@ -28,11 +28,13 @@ struct DeltaState {
 struct KvState {
     keys: Vec<f32>,
     values: Vec<f32>,
+    qsa_raw_k: Vec<f32>,
+    qsa_block_k: Vec<f32>,
 }
 
 pub(crate) enum CpuAttentionSnap {
     Linear { history: Vec<f32>, memory: Vec<f32> },
-    Full { keys: Vec<f32>, values: Vec<f32> },
+    Full { keys: Vec<f32>, values: Vec<f32>, qsa_raw_k: Vec<f32>, qsa_block_k: Vec<f32> },
 }
 
 pub(crate) fn dim(cfg: &Value, key: &str) -> Result<usize, String> {
@@ -136,6 +138,8 @@ impl Layer {
             Attention::Full { state, .. } => Some(CpuAttentionSnap::Full {
                 keys: state.keys.clone(),
                 values: state.values.clone(),
+                qsa_raw_k: state.qsa_raw_k.clone(),
+                qsa_block_k: state.qsa_block_k.clone(),
             }),
             Attention::Resident(_) => None,
         }
@@ -148,9 +152,11 @@ impl Layer {
                 state.memory = memory.clone();
                 true
             }
-            (Attention::Full { state, .. }, CpuAttentionSnap::Full { keys, values }) => {
+            (Attention::Full { state, .. }, CpuAttentionSnap::Full { keys, values, qsa_raw_k, qsa_block_k }) => {
                 state.keys = keys.clone();
                 state.values = values.clone();
+                state.qsa_raw_k = qsa_raw_k.clone();
+                state.qsa_block_k = qsa_block_k.clone();
                 true
             }
             _ => false,
@@ -460,6 +466,14 @@ fn softmax(x: &mut [f32]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct QsaConfig {
+    n_heads: usize,
+    head_dim: usize,
+    compress_ratio: usize,
+    block_topk: usize,
+}
+
 struct FullConfig {
     nq: usize,
     nk: usize,
@@ -471,6 +485,7 @@ struct FullConfig {
     theta: f32,
     rotary: usize,
     attention_bias: bool,
+    qsa: Option<QsaConfig>,
 }
 
 impl FullConfig {
@@ -512,8 +527,23 @@ impl FullConfig {
             let kind = value.as_str().ok_or("invalid RoPE type")?;
             if kind != "default" && kind != "mrope" { return Err(format!("unsupported RoPE type: {kind}")); }
         }
+        let qsa = if cfg["model_type"] == "qwen4_moe_text"
+            && !cfg["indexer_budget"].is_null()
+            && !cfg["indexer_compress_ratio"].is_null()
+        {
+            let budget = dim(cfg, "indexer_budget")?;
+            let ratio = dim(cfg, "indexer_compress_ratio")?;
+            if !budget.is_multiple_of(ratio) {
+                return Err("Qwen4 indexer_budget must be divisible by indexer_compress_ratio".into());
+            }
+            let n_heads = if cfg["indexer_n_heads"].is_null() { 4 } else { dim(cfg, "indexer_n_heads")? };
+            let head_dim = if cfg["indexer_head_dim"].is_null() { 128 } else { dim(cfg, "indexer_head_dim")? };
+            Some(QsaConfig { n_heads, head_dim, compress_ratio: ratio, block_topk: budget / ratio })
+        } else {
+            None
+        };
         Ok(Self { nq, nk, d, stride, q_width, kv_width, eps, theta, rotary,
-            attention_bias: flag("attention_bias", false)? })
+            attention_bias: flag("attention_bias", false)?, qsa })
     }
 }
 
@@ -521,7 +551,7 @@ fn full_attention(
     c: &Checkpoint, config: &FullConfig, base: &str, x: &[f32], pos: usize,
     state: &mut KvState, offset: f32,
 ) -> Result<Vec<f32>, String> {
-    let FullConfig { nq, nk, d, stride, q_width, kv_width, eps, theta, rotary, attention_bias } = *config;
+    let FullConfig { nq, nk, d, stride, q_width, kv_width, eps, theta, rotary, attention_bias, qsa } = *config;
     let bias = |name: &str, mut y: Vec<f32>| -> Result<Vec<f32>, String> {
         let path = format!("{base}.{name}_proj");
         if attention_bias {
@@ -551,23 +581,108 @@ fn full_attention(
     }
     state.keys.extend(k);
     state.values.extend(v);
+
+    // Optional Qwen4 Sparse Attention (QSA) indexer selection on host fallback.
+    let attended: Option<Vec<usize>> = if let Some(qc) = qsa.filter(|_| c.has(&format!("{base}.indexer.index_qk_proj.weight"))) {
+        let mut qk = c.linear(&format!("{base}.indexer.index_qk_proj"), x)?;
+        width("index_qk_proj", &qk, (qc.n_heads + 1) * qc.head_dim)?;
+        let qnw = c.values(&format!("{base}.indexer.q_layernorm.weight"))?;
+        let knw = c.values(&format!("{base}.indexer.k_layernorm.weight"))?;
+        width("indexer.q_layernorm", &qnw, qc.head_dim)?;
+        width("indexer.k_layernorm", &knw, qc.head_dim)?;
+        let raw_k = &qk[qc.n_heads * qc.head_dim..];
+        state.qsa_raw_k.truncate(pos * qc.head_dim);
+        state.qsa_raw_k.extend_from_slice(raw_k);
+        let complete_blocks = (pos + 1) / qc.compress_ratio;
+        let have_blocks = state.qsa_block_k.len() / qc.head_dim;
+        if have_blocks > complete_blocks {
+            state.qsa_block_k.truncate(complete_blocks * qc.head_dim);
+        }
+        for b in (state.qsa_block_k.len() / qc.head_dim)..complete_blocks {
+            let mut pooled = vec![0.0f32; qc.head_dim];
+            for r in 0..qc.compress_ratio {
+                let src = &state.qsa_raw_k[(b * qc.compress_ratio + r) * qc.head_dim..][..qc.head_dim];
+                for (dst, &sv) in pooled.iter_mut().zip(src) { *dst += sv; }
+            }
+            let inv_r = 1.0 / (qc.compress_ratio as f32);
+            for v in &mut pooled { *v *= inv_r; }
+            rms(&mut pooled, &knw, eps, offset);
+            rotate(&mut pooled, rotary, theta, b * qc.compress_ratio);
+            state.qsa_block_k.extend_from_slice(&pooled);
+        }
+        if complete_blocks > qc.block_topk {
+            let q_idx = &mut qk[..qc.n_heads * qc.head_dim];
+            for h in q_idx.chunks_exact_mut(qc.head_dim) {
+                rms(h, &qnw, eps, offset);
+                rotate(h, rotary, theta, pos);
+            }
+            let inv_sd = (qc.head_dim as f32).sqrt().recip();
+            let mut bscores: Vec<(usize, f32)> = (0..complete_blocks).map(|b| {
+                let bk = &state.qsa_block_k[b * qc.head_dim..(b + 1) * qc.head_dim];
+                let mut sum = 0.0f32;
+                for h in q_idx.chunks_exact(qc.head_dim) {
+                    sum += dot(h, bk).max(0.0);
+                }
+                (b, sum * inv_sd)
+            }).collect();
+            bscores.select_nth_unstable_by(qc.block_topk, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            bscores.truncate(qc.block_topk);
+            bscores.sort_unstable_by_key(|&(b, _)| b);
+            let mut idxs = Vec::with_capacity(qc.block_topk * qc.compress_ratio + qc.compress_ratio);
+            for (b, _) in bscores {
+                for r in 0..qc.compress_ratio {
+                    idxs.push(b * qc.compress_ratio + r);
+                }
+            }
+            for t in (complete_blocks * qc.compress_ratio)..=pos {
+                idxs.push(t);
+            }
+            Some(idxs)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut out = vec![0.; nq * d];
-    let mut scores = vec![0.; pos + 1];
     let scale = (d as f32).sqrt().recip();
-    for (i, packed) in qg.chunks_exact_mut(stride).enumerate() {
-        let (q, gate) = packed.split_at_mut(d);
-        rms(q, &qw, eps, offset);
-        rotate(q, rotary, theta, pos);
-        let start = i / (nq / nk) * d;
-        for (score, keys) in scores.iter_mut().zip(state.keys.chunks_exact(kv_width)) {
-            *score = dot(q, &keys[start..start + d]) * scale;
+    if let Some(ref idxs) = attended {
+        let mut scores = vec![0.; idxs.len()];
+        for (i, packed) in qg.chunks_exact_mut(stride).enumerate() {
+            let (q, gate) = packed.split_at_mut(d);
+            rms(q, &qw, eps, offset);
+            rotate(q, rotary, theta, pos);
+            let start = i / (nq / nk) * d;
+            for (score, &t) in scores.iter_mut().zip(idxs) {
+                let krow = &state.keys[t * kv_width + start..t * kv_width + start + d];
+                *score = dot(q, krow) * scale;
+            }
+            softmax(&mut scores)?;
+            let head = &mut out[i * d..(i + 1) * d];
+            for (&score, &t) in scores.iter().zip(idxs) {
+                let vrow = &state.values[t * kv_width + start..t * kv_width + start + d];
+                for (dst, &val) in head.iter_mut().zip(vrow) { *dst += score * val; }
+            }
+            for (val, g) in head.iter_mut().zip(gate) { *val *= sigmoid(*g); }
         }
-        softmax(&mut scores)?;
-        let head = &mut out[i * d..(i + 1) * d];
-        for (score, values) in scores.iter().zip(state.values.chunks_exact(kv_width)) {
-            for (dst, val) in head.iter_mut().zip(&values[start..start + d]) { *dst += score * val; }
+    } else {
+        let mut scores = vec![0.; pos + 1];
+        for (i, packed) in qg.chunks_exact_mut(stride).enumerate() {
+            let (q, gate) = packed.split_at_mut(d);
+            rms(q, &qw, eps, offset);
+            rotate(q, rotary, theta, pos);
+            let start = i / (nq / nk) * d;
+            for (score, keys) in scores.iter_mut().zip(state.keys.chunks_exact(kv_width)) {
+                *score = dot(q, &keys[start..start + d]) * scale;
+            }
+            softmax(&mut scores)?;
+            let head = &mut out[i * d..(i + 1) * d];
+            for (score, values) in scores.iter().zip(state.values.chunks_exact(kv_width)) {
+                for (dst, val) in head.iter_mut().zip(&values[start..start + d]) { *dst += score * val; }
+            }
+            for (val, g) in head.iter_mut().zip(gate) { *val *= sigmoid(*g); }
         }
-        for (val, g) in head.iter_mut().zip(gate) { *val *= sigmoid(*g); }
     }
     bias("o", c.linear(&format!("{base}.o_proj"), &out)?)
 }

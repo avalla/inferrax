@@ -145,7 +145,10 @@ impl Qwen4 {
             let mut layers = Vec::with_capacity(tpl.layers.len());
             let mut ok = true;
             for l in &tpl.layers {
-                let Some(block) = l.block.clone_fresh(c)? else { ok = false; break };
+                let Some(mut block) = l.block.clone_fresh(c)? else { ok = false; break };
+                if let Some(st) = block.resident_state() {
+                    st.set_max_pos(tpl.limit);
+                }
                 let ple = l.ple.as_ref().map(Ple::clone_fresh);
                 layers.push(Layer { block, ple, meta: l.meta.clone() });
             }
@@ -197,8 +200,16 @@ impl Qwen4 {
                 )
             };
         let mut layers = Vec::with_capacity(count);
+        let mut has_qsa_indexer = false;
+        let mut has_gqa = false;
         for (i, enabled) in ple_layers(cfg, count)?.into_iter().enumerate() {
             let block = qwen::Layer::new(c, model_prefix, i)?;
+            if !block.is_linear() {
+                has_gqa = true;
+                if c.has(&format!("{}.self_attn.indexer.index_qk_proj.weight", block.base)) {
+                    has_qsa_indexer = true;
+                }
+            }
             let ple = if enabled {
                 Some(Ple::new(c, &format!("{}.ple", block.base), channels, vocab)?)
             } else { None };
@@ -224,6 +235,16 @@ impl Qwen4 {
                 cached_binding: std::cell::RefCell::new(None),
             });
             layers.push(Layer { block, ple, meta });
+        }
+        let limit = if has_gqa && has_qsa_indexer {
+            dim(cfg, "max_position_embeddings")?
+        } else {
+            limit
+        };
+        for l in &mut layers {
+            if let Some(st) = l.block.resident_state() {
+                st.set_max_pos(limit);
+            }
         }
         let embed_id = c.entry_id(&format!("{embed_base}.weight"));
         let final_ids = [

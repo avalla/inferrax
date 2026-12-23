@@ -1,7 +1,7 @@
 //! Select a fixed Metal chain before decoding. Unsupported checkpoint layouts
 //! keep the existing Rust attention path and its own per-sequence state.
 use super::{Attention, Checkpoint, DeltaDims, width};
-use crate::linear::attention::{Shape, State};
+use crate::linear::attention::{QsaShape, Shape, State};
 use std::rc::Rc;
 
 pub(super) struct BlockTemplate {
@@ -9,6 +9,7 @@ pub(super) struct BlockTemplate {
     pub(super) weight_ids: Vec<Option<usize>>,
     pub(super) weights_key: String,
     pub(super) shape: Shape,
+    pub(super) qsa: QsaShape,
     pub(super) weights: Rc<Vec<f32>>,
     pub(super) span: usize,
 }
@@ -20,7 +21,7 @@ pub(super) struct Block {
 
 impl Block {
     pub(super) fn from_template(_c: &Checkpoint, tpl: Rc<BlockTemplate>) -> Result<Self, String> {
-        let state = State::from_validated(tpl.shape, tpl.weights.clone(), None);
+        let state = State::from_validated(tpl.shape, tpl.qsa, tpl.weights.clone(), None);
         Ok(Self { tpl, state })
     }
 
@@ -38,7 +39,7 @@ impl Block {
             weights.extend_from_slice(&values);
             Ok(())
         };
-        let (names, shape) = match attention {
+        let (names, shape, qsa) = match attention {
             Attention::Linear { config, .. } => {
                 let base = format!("{layer}.linear_attn");
                 let DeltaDims { nk, nv, dk, dv } = config.dims;
@@ -63,7 +64,7 @@ impl Block {
                     nk: nk as u32, heads: nv as u32, dk: dk as u32, dv: dv as u32,
                     conv: config.kernel as u32, gate: u32::from(config.sigmoid_gate),
                     rotary: 0, pos: 0, eps: config.eps, theta: 1., offset: 0.,
-                })
+                }, QsaShape::default())
             }
             Attention::Full { config, .. } => {
                 if config.attention_bias || config.nq > 64 || config.d > 256 || config.stride != 2 * config.d {
@@ -71,12 +72,29 @@ impl Block {
                 }
                 let base = format!("{layer}.self_attn");
                 for name in ["q", "k"] { append(&mut weights, format!("{base}.{name}_norm.weight"), config.d)?; }
-                let names = ["q", "k", "v", "o"].map(|p| format!("{base}.{p}_proj")).to_vec();
+                let mut names = ["q", "k", "v", "o"].map(|p| format!("{base}.{p}_proj")).to_vec();
+                let qsa = if let Some(qc) = config.qsa {
+                    if c.has(&format!("{base}.indexer.index_qk_proj.weight")) {
+                        append(&mut weights, format!("{base}.indexer.q_layernorm.weight"), qc.head_dim)?;
+                        append(&mut weights, format!("{base}.indexer.k_layernorm.weight"), qc.head_dim)?;
+                        names.push(format!("{base}.indexer.index_qk_proj"));
+                        QsaShape {
+                            n_heads: qc.n_heads as u32,
+                            head_dim: qc.head_dim as u32,
+                            compress_ratio: qc.compress_ratio as u32,
+                            block_topk: qc.block_topk as u32,
+                        }
+                    } else {
+                        QsaShape::default()
+                    }
+                } else {
+                    QsaShape::default()
+                };
                 (names, Shape {
                     nk: config.nk as u32, heads: config.nq as u32, dk: config.d as u32, dv: config.d as u32,
                     conv: 0, gate: if c.kv_fp16() { 2 } else { 1 }, rotary: config.rotary as u32, pos: 0,
                     eps: config.eps, theta: config.theta, offset: 0.,
-                })
+                }, qsa)
             }
             Attention::Resident(_) => return Err("attention already initialized".into()),
         };
@@ -99,13 +117,13 @@ impl Block {
         let span = (((32 << 20) - bytes) / per_token).min(8);
         let weight_ids = names.iter().map(|n| c.entry_id(&format!("{n}.weight"))).collect();
         let weights_key = format!("{layer}.__attn_weights");
-        let state = State::new(shape, weights)?;
+        let state = State::new_with_qsa(shape, qsa, weights)?;
         let weights_rc = state.weights_rc();
-        let tpl = Rc::new(BlockTemplate { names, weight_ids, weights_key, shape, weights: weights_rc, span });
+        let tpl = Rc::new(BlockTemplate { names, weight_ids, weights_key, shape, qsa, weights: weights_rc, span });
         Ok(Some(Self { tpl, state }))
     }
 
-    pub(super) fn is_linear(&self) -> bool { self.tpl.names.len() == 5 }
+    pub(super) fn is_linear(&self) -> bool { self.tpl.shape.conv != 0 }
 
     pub(super) fn steps(&mut self, c: &Checkpoint, xs: &[&[f32]], pos: usize, offset: f32)
         -> Result<Vec<Vec<f32>>, String>

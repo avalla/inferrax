@@ -342,6 +342,8 @@ impl Qwen4 {
                     let w_ptr = state.weights_slice().as_ptr();
                     let w_len = state.weights_slice().len();
                     let w_buf = state.weights_buf_ptr();
+                    let qsa = state.qsa_val();
+                    let (qsa_raw_state, qsa_block_state) = state.qsa_ptrs_mut();
                     let pre_desc = PrefillPreMoeDesc {
                         attn_state: state.memory_ptr_mut(),
                         qk_slot: state.qk_slot_ptr_mut(),
@@ -361,6 +363,9 @@ impl Qwen4 {
                         ple: ple_desc_storage
                             .as_ref()
                             .map_or(ptr::null(), |d| d as *const PrefillPleDesc),
+                        qsa,
+                        qsa_raw_state,
+                        qsa_block_state,
                     };
                     let cap_slice = (cap_local_len > 0).then_some(&mut cap_scratch[..cap_local_len as usize * width]);
                     let tp0 = prof.then(std::time::Instant::now);

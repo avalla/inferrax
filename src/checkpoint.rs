@@ -359,6 +359,21 @@ impl Checkpoint {
         self.experts.as_ref().map(RefCell::borrow).filter(|cache| cache.stable())
     }
 
+    pub(crate) fn slab_expert_cache(&self) -> Option<std::cell::Ref<'_, ExpertCache>> {
+        self.experts
+            .as_ref()
+            .map(RefCell::borrow)
+            .filter(|cache| cache.slab_enabled() && cache.budget() >= (64 << 20))
+    }
+
+    pub fn preflight_expert_slab(&self) -> Result<(), String> {
+        let gpu = self.gpu()?;
+        let Some(cache) = &self.experts else {
+            return Err("expert cache is disabled (pass --expert-cache-mib >= 64)".into());
+        };
+        cache.borrow_mut().preflight_slab(gpu)
+    }
+
     /// Return the expert cache budget whenever slab-backed residency is active,
     /// independent of decode's eviction-churn backoff (`stable()`), because
     /// layer-major batched prefill explicitly schedules experts in cache-bounded
@@ -1365,6 +1380,11 @@ impl Checkpoint {
             total += q.scales.len() + q.biases.len();
         }
         u32::try_from(total).map_err(|_| format!("{base}: expert plane exceeds u32"))
+    }
+
+    pub(crate) fn expert_affine_spec(&self, base: &str) -> Result<Option<(usize, usize, Dtype)>, String> {
+        let (_, m) = self.matrix(base, Some(0))?;
+        Ok(m.affine.map(|q| (q.bits, q.group, q.dtype)))
     }
 
     /// Return byte size of one expert plane of an MXFP4 (`bits=4, group=32, U8` scales)

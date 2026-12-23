@@ -331,6 +331,92 @@ inline void seq3_dot(device const float *x, thread const Seq3Row (&rows)[R],
     seq3_dot_at<R, N, S>(x, inputs, rows, cols, lane, sum);
 }
 
+struct Seq2Row {
+    device const uint *words;
+    device const ushort *scales, *biases;
+};
+
+inline Seq2Row seq2_row(device const uint *words, device const ushort *scales,
+                        device const ushort *biases, uint cols, uint row) {
+    return {words + ulong(row) * (cols >> 4),
+            scales + ulong(row) * (cols >> 6),
+            biases + ulong(row) * (cols >> 6)};
+}
+
+template <uint R, uint N, uint S = 1>
+inline void seq2_dot_at(device const float *x, thread const uint (&inputs)[N],
+                        thread const Seq2Row (&rows)[R], uint cols, uint lane,
+                        thread float (&sum)[N][R]) {
+    uint lg = lane >> 3;
+    uint word_in_blk = lane >> 1;
+    uint bit_shift = (lane & 1u) * 16u;
+    uint cols4 = cols >> 2;
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+    for (uint col = 0; col < cols; col += 256u * S) {
+        uint raw[S][R];
+        float sc[S][R], bi[S][R];
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < S; ++k) {
+            uint wb = (col + k * 256u) >> 4;
+            uint gi = (col >> 6) + k * 4u + lg;
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < R; ++r) {
+                raw[k][r] = rows[r].words[wb + word_in_blk];
+                sc[k][r] = unpack_bf16_1(rows[r].scales[gi]);
+                bi[k][r] = unpack_bf16_1(rows[r].biases[gi]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < S; ++k) {
+            uint xoff4 = ((col >> 2) + k * 64u) + lane * 2u;
+            if constexpr (N == 1) {
+                float4 xa = x4[ulong(inputs[0]) * cols4 + xoff4];
+                float4 xb = x4[ulong(inputs[0]) * cols4 + xoff4 + 1u];
+                float sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+                #pragma clang loop unroll(full)
+                for (uint r = 0; r < R; ++r) {
+                    uint p = raw[k][r] >> bit_shift;
+                    float d = dot(float4(p & 3u, (p >> 2) & 3u, (p >> 4) & 3u, (p >> 6) & 3u), xa)
+                            + dot(float4((p >> 8) & 3u, (p >> 10) & 3u, (p >> 12) & 3u, (p >> 14) & 3u), xb);
+                    sum[0][r] = fma(d, sc[k][r], fma(sx, bi[k][r], sum[0][r]));
+                }
+            } else {
+                float sx[N];
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < N; ++i) {
+                    float4 xa = x4[ulong(inputs[i]) * cols4 + xoff4];
+                    float4 xb = x4[ulong(inputs[i]) * cols4 + xoff4 + 1u];
+                    sx[i] = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+                }
+                #pragma clang loop unroll(full)
+                for (uint r = 0; r < R; ++r) {
+                    uint p = raw[k][r] >> bit_shift;
+                    float4 ca = float4(p & 3u, (p >> 2) & 3u, (p >> 4) & 3u, (p >> 6) & 3u);
+                    float4 cb = float4((p >> 8) & 3u, (p >> 10) & 3u, (p >> 12) & 3u, (p >> 14) & 3u);
+                    float s_r = sc[k][r], b_r = bi[k][r];
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < N; ++i) {
+                        float4 xa = x4[ulong(inputs[i]) * cols4 + xoff4];
+                        float4 xb = x4[ulong(inputs[i]) * cols4 + xoff4 + 1u];
+                        float d = dot(ca, xa) + dot(cb, xb);
+                        sum[i][r] = fma(d, s_r, fma(sx[i], b_r, sum[i][r]));
+                    }
+                }
+            }
+        }
+    }
+    for (uint i = 0; i < N; ++i)
+        for (uint r = 0; r < R; ++r) sum[i][r] = simd_sum(sum[i][r]);
+}
+
+template <uint R, uint N, uint S = 1>
+inline void seq2_dot(device const float *x, thread const Seq2Row (&rows)[R],
+                     uint cols, uint lane, thread float (&sum)[N][R]) {
+    uint inputs[N];
+    for (uint i = 0; i < N; ++i) inputs[i] = i;
+    seq2_dot_at<R, N, S>(x, inputs, rows, cols, lane, sum);
+}
+
 template <uint R, uint N, uint S = 1>
 inline void seq3_tile(device const float *x, device const uint *words, device float *y,
                       constant Layout &s, device const ushort *scales, device const ushort *biases,

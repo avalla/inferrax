@@ -28,13 +28,25 @@ pub(crate) struct Shape {
     pub offset: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct QsaShape {
+    pub n_heads: u32,
+    pub head_dim: u32,
+    pub compress_ratio: u32,
+    pub block_topk: u32, // zero disables sparse QSA
+}
+
 pub(crate) struct State {
     shape: Shape,
+    qsa: QsaShape,
     weights: Rc<Vec<f32>>,
     weights_buf: Option<Rc<super::Packed>>,
     pool: *mut c_void,
     memory: *mut c_void,
     backup: *mut c_void,
+    qsa_raw_k: *mut c_void,
+    qsa_block_k: *mut c_void,
     qk_slot: u32,
     backup_qk_slot: u32,
     recording: Option<Recording>,
@@ -312,17 +324,24 @@ pub(crate) fn build_cached_bindings(
         }
     }
     let s = &state.shape;
+    let qsa = state.qsa;
     let k = (s.nk * s.dk) as usize;
     let v = (s.heads * s.dv) as usize;
     let heads = s.heads as usize;
+    let has_qsa = s.conv == 0 && qsa.block_topk > 0;
     let expected: &[usize] = if s.conv == 0 { &[2 * v, k, k] } else { &[2 * k + v, v, heads, heads] };
-    if attention.len() != expected.len() + 1 { return Ok(None); }
+    let want_len = expected.len() + 1 + usize::from(has_qsa);
+    if attention.len() != want_len { return Ok(None); }
     let mut attn_native = [NativeProjection::zeroed(); 5];
     for (i, m) in attention.iter().enumerate() {
         let m = m.as_ref().unwrap();
-        let (rows, cols) = match expected.get(i) {
-            Some(&rows) => (rows, width),
-            None => (width, v),
+        let (rows, cols) = if has_qsa && i == 4 {
+            (((qsa.n_heads + 1) * qsa.head_dim) as usize, width)
+        } else {
+            match expected.get(i) {
+                Some(&rows) => (rows, width),
+                None => (width, v),
+            }
         };
         if (m.rows, m.width) != (rows, cols) { return Ok(None); }
         attn_native[i] = NativeProjection::matrix(m)?;
@@ -380,6 +399,9 @@ struct AttentionLayer {
     cache: *mut CachedExperts,
     capture: *mut f32,
     ple: *const PleLayer,
+    qsa: QsaShape,
+    qsa_raw_states: [*mut *mut c_void; 8],
+    qsa_block_states: [*mut *mut c_void; 8],
 }
 
 #[repr(C)]
@@ -498,7 +520,12 @@ pub(crate) fn final_mixer(gpu: &Linear, spec: &FinalSpec<'_>, streams: &[&[f32]]
 }
 
 impl State {
+    #[cfg(test)]
     pub(crate) fn new(shape: Shape, weights: Vec<f32>) -> Result<Self, String> {
+        Self::new_with_qsa(shape, QsaShape::default(), weights)
+    }
+
+    pub(crate) fn new_with_qsa(shape: Shape, qsa: QsaShape, weights: Vec<f32>) -> Result<Self, String> {
         let s = shape;
         if !(1..=64).contains(&s.heads) || s.nk == 0 || !s.heads.is_multiple_of(s.nk)
             || !(1..=256).contains(&s.dk) || !(1..=256).contains(&s.dv)
@@ -508,24 +535,40 @@ impl State {
         {
             return Err("invalid resident attention shape".into());
         }
-        // Bounded above: even at 2048 positions every GPU index fits uint.
-        let expected = if s.conv == 0 { 2 * s.dk } else {
+        if qsa.block_topk > 0 {
+            if s.conv != 0 || qsa.n_heads == 0 || qsa.n_heads > 16
+                || qsa.head_dim == 0 || qsa.head_dim > 256 || qsa.compress_ratio == 0
+                || qsa.block_topk > 2048 || s.rotary > qsa.head_dim
+            {
+                return Err("invalid resident QSA shape".into());
+            }
+        }
+        let qsa_norms = if s.conv == 0 && qsa.block_topk > 0 { 2 * qsa.head_dim } else { 0 };
+        let expected = if s.conv == 0 { 2 * s.dk + qsa_norms } else {
             (2 * s.nk * s.dk + s.heads * s.dv) * s.conv + 2 * s.heads + s.dv
         };
         if weights.len() != expected as usize || !all_finite(&weights) {
             return Err("invalid resident attention weights".into());
         }
-        Ok(Self { shape, weights: Rc::new(weights), weights_buf: None, pool: ptr::null_mut(), memory: ptr::null_mut(), backup: ptr::null_mut(),
-            qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, max_pos: 2048 })
+        Ok(Self {
+            shape, qsa, weights: Rc::new(weights), weights_buf: None, pool: ptr::null_mut(),
+            memory: ptr::null_mut(), backup: ptr::null_mut(),
+            qsa_raw_k: ptr::null_mut(), qsa_block_k: ptr::null_mut(),
+            qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, max_pos: 2048,
+        })
     }
 
     pub(crate) fn weights_rc(&self) -> Rc<Vec<f32>> {
         self.weights.clone()
     }
 
-    pub(crate) fn from_validated(shape: Shape, weights: Rc<Vec<f32>>, weights_buf: Option<Rc<super::Packed>>) -> Self {
-        Self { shape, weights, weights_buf, pool: ptr::null_mut(), memory: ptr::null_mut(), backup: ptr::null_mut(),
-            qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, max_pos: 2048 }
+    pub(crate) fn from_validated(shape: Shape, qsa: QsaShape, weights: Rc<Vec<f32>>, weights_buf: Option<Rc<super::Packed>>) -> Self {
+        Self {
+            shape, qsa, weights, weights_buf, pool: ptr::null_mut(),
+            memory: ptr::null_mut(), backup: ptr::null_mut(),
+            qsa_raw_k: ptr::null_mut(), qsa_block_k: ptr::null_mut(),
+            qk_slot: 0, backup_qk_slot: 0, recording: None, from_backup: false, poisoned: false, max_pos: 2048,
+        }
     }
 
     pub(crate) fn set_max_pos(&mut self, max_pos: usize) {
@@ -533,6 +576,10 @@ impl State {
     }
 
     pub(crate) fn shape_val(&self) -> Shape { self.shape }
+    pub(crate) fn qsa_val(&self) -> QsaShape { self.qsa }
+    pub(crate) fn qsa_ptrs_mut(&mut self) -> (*mut *mut c_void, *mut *mut c_void) {
+        (&mut self.qsa_raw_k, &mut self.qsa_block_k)
+    }
     pub(crate) fn is_clean_for_prefill(&self, pos: usize, span: usize) -> bool {
         !self.poisoned
             && !self.from_backup
@@ -672,6 +719,8 @@ impl State {
         }
         let logs = [self.log(); 8];
         let mut states = [ptr::null_mut(); 8];
+        let mut qsa_raw_states = [ptr::null_mut(); 8];
+        let mut qsa_block_states = [ptr::null_mut(); 8];
         let mut sources = [ptr::null_mut(); 8];
         let mut qk_slots = [0u32; 8];
         if self.from_backup {
@@ -681,12 +730,15 @@ impl State {
             qk_slots[0] = self.qk_slot;
         }
         states[0] = &mut self.memory;
+        qsa_raw_states[0] = &mut self.qsa_raw_k;
+        qsa_block_states[0] = &mut self.qsa_block_k;
         AttentionLayer {
             states, sources, logs, qk_slots, sequences: 1, shape: Shape { offset, ..self.shape }, jobs,
             weights: self.weights.as_ptr(),
             weights_buf: self.weights_buf.as_ref().map_or(ptr::null_mut(), |p| p.handle.as_ptr()),
             weight_count: self.weights.len(),
             chain: ptr::null(), cache: ptr::null_mut(), capture: ptr::null_mut(), ple: ptr::null(),
+            qsa: self.qsa, qsa_raw_states, qsa_block_states,
         }
     }
 
@@ -899,6 +951,8 @@ impl State {
                 state.bind_pool(gpu);
                 item.logs[i + 1] = state.log();
                 item.states[i + 1] = &mut state.memory;
+                item.qsa_raw_states[i + 1] = &mut state.qsa_raw_k;
+                item.qsa_block_states[i + 1] = &mut state.qsa_block_k;
                 if state.from_backup {
                     item.sources[i + 1] = state.backup;
                     item.qk_slots[i + 1] = state.backup_qk_slot;
@@ -1154,6 +1208,7 @@ impl State {
         -> Result<[NativeProjection; 5], String>
     {
         let s = &self.shape;
+        let qsa = self.qsa;
         if self.poisoned { return Err("invalid resident state after failed submission".into()); }
         if !(1..=MAX_ROUTED_ROWS).contains(&span) || pos != s.pos as usize || pos + span > self.max_pos || !offset.is_finite() {
             return Err(format!("invalid resident attention input at position {pos}"));
@@ -1161,14 +1216,21 @@ impl State {
         let k = (s.nk * s.dk) as usize;
         let v = (s.heads * s.dv) as usize;
         let heads = s.heads as usize;
+        let has_qsa = s.conv == 0 && qsa.block_topk > 0;
         let expected: &[usize] = if s.conv == 0 { &[2 * v, k, k] } else { &[2 * k + v, v, heads, heads] };
-        if matrices.len() != expected.len() + 1 { return Err("invalid attention projection count".into()); }
+        if matrices.len() != expected.len() + 1 + usize::from(has_qsa) {
+            return Err("invalid attention projection count".into());
+        }
         let mut jobs = [NativeProjection::zeroed(); 5];
         for (i, m) in matrices.iter().enumerate() {
             let m = m.as_ref().ok_or("missing attention projection")?;
-            let (rows, cols) = match expected.get(i) {
-                Some(&rows) => (rows, width),
-                None => (width, v),
+            let (rows, cols) = if has_qsa && i == 4 {
+                (((qsa.n_heads + 1) * qsa.head_dim) as usize, width)
+            } else {
+                match expected.get(i) {
+                    Some(&rows) => (rows, width),
+                    None => (width, v),
+                }
             };
             if (m.rows, m.width) != (rows, cols) {
                 return Err(format!("invalid attention projection {i}, expected [{rows}, {cols}]"));
@@ -1182,6 +1244,7 @@ impl State {
         -> Result<Vec<NativeProjection>, String>
     {
         let s = &self.shape;
+        let qsa = self.qsa;
         if self.poisoned { return Err("invalid resident state after failed submission".into()); }
         if !(1..=MAX_ROUTED_ROWS).contains(&span) || pos != s.pos as usize || pos + span > self.max_pos || !offset.is_finite() {
             return Err(format!("invalid resident attention input at position {pos}"));
@@ -1189,13 +1252,20 @@ impl State {
         let k = (s.nk * s.dk) as usize;
         let v = (s.heads * s.dv) as usize;
         let heads = s.heads as usize;
+        let has_qsa = s.conv == 0 && qsa.block_topk > 0;
         let expected: &[usize] = if s.conv == 0 { &[2 * v, k, k] } else { &[2 * k + v, v, heads, heads] };
-        if matrices.len() != expected.len() + 1 { return Err("invalid attention projection count".into()); }
+        if matrices.len() != expected.len() + 1 + usize::from(has_qsa) {
+            return Err("invalid attention projection count".into());
+        }
         let mut jobs = Vec::with_capacity(matrices.len());
         for (i, m) in matrices.iter().enumerate() {
-            let (rows, cols) = match expected.get(i) {
-                Some(&rows) => (rows, width),
-                None => (width, v),
+            let (rows, cols) = if has_qsa && i == 4 {
+                (((qsa.n_heads + 1) * qsa.head_dim) as usize, width)
+            } else {
+                match expected.get(i) {
+                    Some(&rows) => (rows, width),
+                    None => (width, v),
+                }
             };
             if (m.rows, m.width) != (rows, cols) {
                 return Err(format!("invalid attention projection {i}, expected [{rows}, {cols}]"));
@@ -1241,7 +1311,7 @@ unsafe fn submit(gpu: &Linear, layers: &[AttentionLayer], xs: &[&[f32]], width: 
 
 impl Drop for State {
     fn drop(&mut self) {
-        for memory in [self.memory, self.backup] {
+        for memory in [self.memory, self.backup, self.qsa_raw_k, self.qsa_block_k] {
             // SAFETY: each non-null slot owns one distinct retained private buffer.
             if !memory.is_null() { unsafe { emlx_pool_recycle(self.pool, memory) }; }
         }

@@ -23,6 +23,10 @@ typedef struct {
     id<MTLComputePipelineState> moe_w1_act_grp;
     id<MTLComputePipelineState> moe_w2_combine;
     id<MTLComputePipelineState> moe_w2_grp;
+    id<MTLComputePipelineState> moe_w1_act_u2;
+    id<MTLComputePipelineState> moe_w1_act_grp_u2;
+    id<MTLComputePipelineState> moe_w2_combine_u2;
+    id<MTLComputePipelineState> moe_w2_grp_u2;
     id<MTLComputePipelineState> moe_reduce;
     id<MTLComputePipelineState> mxfp4_moe_w1_act;
     id<MTLComputePipelineState> mxfp4_moe_w2_combine;
@@ -81,7 +85,9 @@ static EmlxM5State *m5_ensure_pipelines(EmlxLinear *linear, char *error, size_t 
         @"m5_mqa_write_kv", @"m5_mqa_flash",
         @"m5_idx_qnorm", @"m5_idx_knorm_write", @"m5_idx_score", @"m5_idx_topk",
         @"m5_moe_select", @"m5_moe_group", @"m5_moe_w1_act", @"m5_moe_w1_act_grp",
-        @"m5_moe_w2_combine", @"m5_moe_w2_grp", @"m5_moe_reduce",
+        @"m5_moe_w2_combine", @"m5_moe_w2_grp",
+        @"m5_moe_w1_act_u2", @"m5_moe_w1_act_grp_u2",
+        @"m5_moe_w2_combine_u2", @"m5_moe_w2_grp_u2", @"m5_moe_reduce",
         @"m5_mxfp4_moe_w1_act", @"m5_mxfp4_moe_w2_combine",
         @"m5_quantize_q8_to_q2", @"m5_quantize_quant_to_q2", @"m5_q2_lm_head_topk",
         @"m5_q8_rescore_tiles", @"m5_quant_rescore_tiles",
@@ -94,7 +100,9 @@ static EmlxM5State *m5_ensure_pipelines(EmlxLinear *linear, char *error, size_t 
         &st->p.mqa_write_kv, &st->p.mqa_flash,
         &st->p.idx_qnorm, &st->p.idx_knorm_write, &st->p.idx_score, &st->p.idx_topk,
         &st->p.moe_select, &st->p.moe_group, &st->p.moe_w1_act, &st->p.moe_w1_act_grp,
-        &st->p.moe_w2_combine, &st->p.moe_w2_grp, &st->p.moe_reduce,
+        &st->p.moe_w2_combine, &st->p.moe_w2_grp,
+        &st->p.moe_w1_act_u2, &st->p.moe_w1_act_grp_u2,
+        &st->p.moe_w2_combine_u2, &st->p.moe_w2_grp_u2, &st->p.moe_reduce,
         &st->p.mxfp4_moe_w1_act, &st->p.mxfp4_moe_w2_combine,
         &st->p.quantize_q8_to_q2, &st->p.quantize_quant_to_q2, &st->p.q2_lm_head_topk,
         &st->p.q8_rescore_tiles, &st->p.quant_rescore_tiles,
@@ -254,7 +262,7 @@ typedef struct {
 } M5LayerDesc;
 
 typedef struct {
-    uint32_t hidden, eps_bits;
+    uint32_t hidden, expert_bits;
     float eps, max_forget, clamp_scale, routed_scale;
     uint32_t heads, dim;
     uint32_t idx_heads, idx_dim, idx_topk;
@@ -852,11 +860,12 @@ bool emlx_mistral5_forward(void *handle,
             }
             if (L->ffn_kind == 2) {
                 prof_stage(&prof, command, &encoder, ProfMoeGateUp);
+                bool moe_u2 = (cfg->expert_bits == 2u);
                 M5MoeShape ms = {cfg->experts, cfg->top_k, cfg->latent, cfg->moe_inter,
                                  (uint32_t)count, L->router_bias_off, (uint32_t)(l + 1u), 0u,
                                  cfg->routed_scale, cfg->clamp_scale};
                 if (use_moe_grp) {
-                    id<MTLComputePipelineState> w1p = p->moe_w1_act_grp;
+                    id<MTLComputePipelineState> w1p = moe_u2 ? p->moe_w1_act_grp_u2 : p->moe_w1_act_grp;
                     size_t threads = w1p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
                     [encoder setComputePipelineState:w1p];
                     [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
@@ -868,7 +877,7 @@ bool emlx_mistral5_forward(void *handle,
                     [encoder dispatchThreads:MTLSizeMake((size_t)(cfg->moe_inter / 4) * SimdWidth, slots, 1)
                        threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
                 } else {
-                    id<MTLComputePipelineState> w1p = p->moe_w1_act;
+                    id<MTLComputePipelineState> w1p = moe_u2 ? p->moe_w1_act_u2 : p->moe_w1_act;
                     size_t threads = w1p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
                     [encoder setComputePipelineState:w1p];
                     [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
@@ -906,11 +915,12 @@ bool emlx_mistral5_forward(void *handle,
                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 if (L->ffn_kind == 2) {
                     prof_stage(&prof, command, &encoder, ProfMoeDown);
+                    bool moe_u2 = (cfg->expert_bits == 2u);
                     M5MoeShape ms = {cfg->experts, cfg->top_k, cfg->latent, cfg->moe_inter,
                                      (uint32_t)count, L->router_bias_off, (uint32_t)(l + 1u), 0u,
                                      cfg->routed_scale, cfg->clamp_scale};
                     if (use_moe_grp) {
-                        id<MTLComputePipelineState> w2p = p->moe_w2_grp;
+                        id<MTLComputePipelineState> w2p = moe_u2 ? p->moe_w2_grp_u2 : p->moe_w2_grp;
                         size_t threads = w2p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
                         [encoder setComputePipelineState:w2p];
                         [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
@@ -922,7 +932,7 @@ bool emlx_mistral5_forward(void *handle,
                         [encoder dispatchThreads:MTLSizeMake((size_t)(cfg->latent / 4) * SimdWidth, slots, 1)
                            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
                     } else {
-                        [encoder setComputePipelineState:p->moe_w2_combine];
+                        [encoder setComputePipelineState:moe_u2 ? p->moe_w2_combine_u2 : p->moe_w2_combine];
                         [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
                         [encoder setBuffer:linear->staging offset:off_moe_sel atIndex:1];
                         [encoder setBuffer:linear->staging offset:off_moe_wt atIndex:2];
@@ -1017,11 +1027,12 @@ bool emlx_mistral5_forward(void *handle,
                     }
                 }
                 if (L->ffn_kind == 2) {
+                    bool moe_u2 = (cfg->expert_bits == 2u);
                     M5MoeShape ms = {cfg->experts, cfg->top_k, cfg->latent, cfg->moe_inter,
                                      (uint32_t)count, L->router_bias_off, (uint32_t)(l + 1u), 0u,
                                      cfg->routed_scale, cfg->clamp_scale};
                     if (use_moe_grp) {
-                        id<MTLComputePipelineState> w2p = p->moe_w2_grp;
+                        id<MTLComputePipelineState> w2p = moe_u2 ? p->moe_w2_grp_u2 : p->moe_w2_grp;
                         size_t threads = w2p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
                         [encoder setComputePipelineState:w2p];
                         [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
@@ -1033,7 +1044,7 @@ bool emlx_mistral5_forward(void *handle,
                         [encoder dispatchThreads:MTLSizeMake((size_t)(cfg->latent / 4) * SimdWidth, slots, 1)
                            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
                     } else {
-                        [encoder setComputePipelineState:p->moe_w2_combine];
+                        [encoder setComputePipelineState:moe_u2 ? p->moe_w2_combine_u2 : p->moe_w2_combine];
                         [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
                         [encoder setBuffer:linear->staging offset:off_moe_sel atIndex:1];
                         [encoder setBuffer:linear->staging offset:off_moe_wt atIndex:2];
@@ -2868,6 +2879,12 @@ typedef struct {
     id<MTLComputePipelineState> pso_moe_w2_nax_m16;
     id<MTLComputePipelineState> pso_moe_w2_nax_m32;
     id<MTLComputePipelineState> pso_moe_w2_nax;
+    id<MTLComputePipelineState> pso_moe_w1_u2_nax_m16;
+    id<MTLComputePipelineState> pso_moe_w1_u2_nax_m32;
+    id<MTLComputePipelineState> pso_moe_w1_u2_nax;
+    id<MTLComputePipelineState> pso_moe_w2_u2_nax_m16;
+    id<MTLComputePipelineState> pso_moe_w2_u2_nax_m32;
+    id<MTLComputePipelineState> pso_moe_w2_u2_nax;
     id<MTLComputePipelineState> pso_gather_x;
     id<MTLComputePipelineState> pso_wave_add;
     id<MTLComputePipelineState> pso_moe_select;
@@ -2904,6 +2921,12 @@ static EmlxM5PrefillArena *m5_prefill_ensure_psos(EmlxLinear *linear, EmlxM5Stat
     a->pso_moe_w2_nax_m16 = prefill_pso(dev, fast, @"m5_prefill_moe_w2_nax_m16");
     a->pso_moe_w2_nax_m32 = prefill_pso(dev, fast, @"m5_prefill_moe_w2_nax_m32");
     a->pso_moe_w2_nax     = prefill_pso(dev, fast, @"m5_prefill_moe_w2_nax");
+    a->pso_moe_w1_u2_nax_m16 = prefill_pso(dev, fast, @"m5_prefill_moe_w1_u2_nax_m16");
+    a->pso_moe_w1_u2_nax_m32 = prefill_pso(dev, fast, @"m5_prefill_moe_w1_u2_nax_m32");
+    a->pso_moe_w1_u2_nax     = prefill_pso(dev, fast, @"m5_prefill_moe_w1_u2_nax");
+    a->pso_moe_w2_u2_nax_m16 = prefill_pso(dev, fast, @"m5_prefill_moe_w2_u2_nax_m16");
+    a->pso_moe_w2_u2_nax_m32 = prefill_pso(dev, fast, @"m5_prefill_moe_w2_u2_nax_m32");
+    a->pso_moe_w2_u2_nax     = prefill_pso(dev, fast, @"m5_prefill_moe_w2_u2_nax");
     a->pso_gather_x    = prefill_pso(dev, safe, @"m5_prefill_gather_x");
     a->pso_wave_add    = prefill_pso(dev, safe, @"m5_prefill_moe_wave_add");
     a->pso_moe_select  = prefill_pso(dev, safe, @"m5_prefill_moe_select");
@@ -2914,6 +2937,8 @@ static EmlxM5PrefillArena *m5_prefill_ensure_psos(EmlxLinear *linear, EmlxM5Stat
                      a->pso_bf16_nax &&
                      a->pso_moe_w1_nax_m16 && a->pso_moe_w1_nax_m32 && a->pso_moe_w1_nax &&
                      a->pso_moe_w2_nax_m16 && a->pso_moe_w2_nax_m32 && a->pso_moe_w2_nax &&
+                     a->pso_moe_w1_u2_nax_m16 && a->pso_moe_w1_u2_nax_m32 && a->pso_moe_w1_u2_nax &&
+                     a->pso_moe_w2_u2_nax_m16 && a->pso_moe_w2_u2_nax_m32 && a->pso_moe_w2_u2_nax &&
                      a->pso_gather_x && a->pso_wave_add && a->pso_moe_select);
     if (!a->psos_ready) {
         report(error, capacity, @"Mistral 5 Metal 4.1 NAX prefill pipelines unavailable");
@@ -3649,14 +3674,15 @@ bool emlx_m5_prefill_layer_moe(void *handle, const M5RunConfig *cfg, const M5Lay
                 [enc dispatchThreadgroups:MTLSizeMake(wv->total_slots, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+                bool moe_u2 = (cfg->expert_bits == 2u);
                 M5PrefillMoeParams mp = {(uint32_t)latent, (uint32_t)moe_inter,
                                          wv->num_tiles, cfg->top_k, cfg->clamp_scale, {0, 0, 0}};
-                id<MTLComputePipelineState> pso_w1 = (wv->max_len <= 16u) ? a->pso_moe_w1_nax_m16
-                                                   : (wv->max_len <= 32u) ? a->pso_moe_w1_nax_m32
-                                                                          : a->pso_moe_w1_nax;
-                id<MTLComputePipelineState> pso_w2 = (wv->max_len <= 16u) ? a->pso_moe_w2_nax_m16
-                                                   : (wv->max_len <= 32u) ? a->pso_moe_w2_nax_m32
-                                                                          : a->pso_moe_w2_nax;
+                id<MTLComputePipelineState> pso_w1 = moe_u2
+                    ? ((wv->max_len <= 16u) ? a->pso_moe_w1_u2_nax_m16 : (wv->max_len <= 32u) ? a->pso_moe_w1_u2_nax_m32 : a->pso_moe_w1_u2_nax)
+                    : ((wv->max_len <= 16u) ? a->pso_moe_w1_nax_m16    : (wv->max_len <= 32u) ? a->pso_moe_w1_nax_m32    : a->pso_moe_w1_nax);
+                id<MTLComputePipelineState> pso_w2 = moe_u2
+                    ? ((wv->max_len <= 16u) ? a->pso_moe_w2_u2_nax_m16 : (wv->max_len <= 32u) ? a->pso_moe_w2_u2_nax_m32 : a->pso_moe_w2_u2_nax)
+                    : ((wv->max_len <= 16u) ? a->pso_moe_w2_nax_m16    : (wv->max_len <= 32u) ? a->pso_moe_w2_nax_m32    : a->pso_moe_w2_nax);
                 [enc setComputePipelineState:pso_w1];
                 [enc setBuffer:a->moe_x_h offset:0 atIndex:0];
                 [enc setBuffer:a->moe_table offset:0 atIndex:1];

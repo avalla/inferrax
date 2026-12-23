@@ -420,7 +420,7 @@ struct M5LayerDesc {
 #[derive(Clone, Copy)]
 struct M5RunConfig {
     hidden: u32,
-    eps_bits: u32,
+    expert_bits: u32,
     eps: f32,
     max_forget: f32,
     clamp_scale: f32,
@@ -739,6 +739,7 @@ struct GpuMistral5 {
     lm_head_id: Option<usize>,
     dense_inter: usize,
     moe_inter: usize,
+    expert_bits: u32,
     max_tile: usize,
     mtp: Option<GpuMtp>,
     pending_gdp_restore: Option<usize>,
@@ -970,6 +971,7 @@ impl GpuMistral5 {
         let zeros = vec![0u8; empty_table_bytes];
         let mut layers = Vec::with_capacity(types.len());
         let mut plane_bytes_seen = 0usize;
+        let mut expert_bits_seen: Option<u32> = None;
         let idx_cfg_ok = cfg.idx_heads.is_some_and(|h| (1..=8).contains(&h)) && cfg.idx_dim == Some(128);
         let idx_heads = cfg.idx_heads.unwrap_or(4);
         let idx_dim = cfg.idx_dim.unwrap_or(128);
@@ -1053,6 +1055,24 @@ impl GpuMistral5 {
                 let Some(up) = check_q8_packed(c, &format!("{mlp}.routed_expert_up_proj"))? else { return Ok(None) };
                 let w1_name = format!("{mlp}.switch_mlp.w1");
                 let w2_name = format!("{mlp}.switch_mlp.w2");
+                let (Some((b1, g1, d1)), Some((b2, g2, d2))) =
+                    (c.expert_affine_spec(&w1_name)?, c.expert_affine_spec(&w2_name)?)
+                else {
+                    return Ok(None);
+                };
+                if g1 != 64 || g2 != 64 || d1 != Dtype::BF16 || d2 != Dtype::BF16
+                    || b1 != b2 || (b1 != 2 && b1 != 3)
+                {
+                    return Ok(None);
+                }
+                let bits = b1 as u32;
+                if let Some(prev) = expert_bits_seen {
+                    if prev != bits {
+                        return Ok(None);
+                    }
+                } else {
+                    expert_bits_seen = Some(bits);
+                }
                 let pb1 = c.expert_plane_bytes(&w1_name)?;
                 let pb2 = c.expert_plane_bytes(&w2_name)?;
                 if pb1 != pb2 || pb1 == 0 {
@@ -1136,6 +1156,7 @@ impl GpuMistral5 {
             lm_head_id,
             dense_inter,
             moe_inter,
+            expert_bits: expert_bits_seen.unwrap_or(3),
             max_tile,
             mtp,
             pending_gdp_restore: None,
@@ -1147,8 +1168,8 @@ impl GpuMistral5 {
     }
 
     fn sync_expert_tables(&mut self, c: &Checkpoint, start_layer: usize) -> Result<Vec<*mut c_void>, String> {
-        let Some(cache) = c.expert_cache() else {
-            return Err("Mistral 5 GPU execution requires active slabbed expert cache".into());
+        let Some(cache) = c.slab_expert_cache() else {
+            return Err("Mistral 5 GPU execution requires an active slabbed expert cache (>= 64 MiB; lower --expert-cache-mib or free GPU memory if slab allocation failed)".into());
         };
         let cid = cache.id();
         let slabs = cache.slab_handles().to_vec();
@@ -1525,7 +1546,7 @@ impl GpuMistral5 {
             }
             let run_cfg = M5RunConfig {
                 hidden: hidden as u32,
-                eps_bits: 0,
+                expert_bits: self.expert_bits,
                 eps: cfg.eps,
                 max_forget: cfg.max_forget,
                 clamp_scale: cfg.clamp,
@@ -2082,7 +2103,7 @@ impl GpuMistral5 {
 
             let run_cfg = M5RunConfig {
                 hidden: hidden as u32,
-                eps_bits: 0,
+                expert_bits: self.expert_bits,
                 eps: cfg.eps,
                 max_forget: cfg.max_forget,
                 clamp_scale: cfg.clamp,
@@ -2249,8 +2270,8 @@ impl GpuMistral5 {
 
         loop {
             let slabs = {
-                let Some(cache) = c.expert_cache() else {
-                    return Err("Mistral 5 MTP requires active slabbed expert cache".into());
+                let Some(cache) = c.slab_expert_cache() else {
+                    return Err("Mistral 5 MTP requires an active slabbed expert cache (>= 64 MiB)".into());
                 };
                 let cid = cache.id();
                 let slabs = cache.slab_handles().to_vec();
@@ -2510,8 +2531,8 @@ impl GpuMistral5 {
             mtp.ids_scratch.resize(total_slots, 0);
 
             let slabs = {
-                let Some(cache) = c.expert_cache() else {
-                    return Err("Mistral 5 MTP requires active slabbed expert cache".into());
+                let Some(cache) = c.slab_expert_cache() else {
+                    return Err("Mistral 5 MTP requires an active slabbed expert cache (>= 64 MiB)".into());
                 };
                 let cid = cache.id();
                 let slabs = cache.slab_handles().to_vec();

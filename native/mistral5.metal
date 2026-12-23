@@ -1524,6 +1524,80 @@ inline Seq3Row m5_expert_row3(device const uint *base, uint row, uint cols, uint
     return seq3_row(base, scales, scales + p_count, cols, row);
 }
 
+inline Seq2Row m5_expert_row2(device const uint *base, uint row, uint cols, uint rows) {
+    ulong w_words = ulong(rows) * (cols >> 4);
+    ulong p_count = ulong(rows) * (cols >> 6);
+    auto scales = reinterpret_cast<device const ushort *>(base + w_words);
+    return seq2_row(base, scales, scales + p_count, cols, row);
+}
+
+// Indirect 2-bit w1 [inter, latent] + fused clamped squared ReLU.
+kernel void m5_moe_w1_act_u2(constant M5MoeShape &s [[buffer(0)]],
+                             device const M5ExpertPlane *selected [[buffer(1)]],
+                             device const float *latent [[buffer(2)]],
+                             device float *hidden [[buffer(3)]],
+                             device const uint *stop [[buffer(4)]],
+                             uint3 pos [[thread_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    if (*stop) return;
+    uint row = (pos.x / 32u) * 4u;
+    uint slot = pos.y;
+    if (row >= s.inter || slot >= s.count * s.top_k) return;
+    uint token = slot / s.top_k;
+    device const uint *w1 = selected[slot].w1;
+    Seq2Row tile[4] = {
+        m5_expert_row2(w1, row + 0u, s.latent, s.inter),
+        m5_expert_row2(w1, row + 1u, s.latent, s.inter),
+        m5_expert_row2(w1, row + 2u, s.latent, s.inter),
+        m5_expert_row2(w1, row + 3u, s.latent, s.inter),
+    };
+    float sum[1][4] = {};
+    seq2_dot<4, 1, 1>(latent + ulong(token) * s.latent, tile, s.latent, lane, sum);
+    if (lane == 0) {
+        device float *dst = hidden + ulong(slot) * s.inter + row;
+        dst[0] = m5_clamp_sq_relu(sum[0][0], s.clamp_scale);
+        dst[1] = m5_clamp_sq_relu(sum[0][1], s.clamp_scale);
+        dst[2] = m5_clamp_sq_relu(sum[0][2], s.clamp_scale);
+        dst[3] = m5_clamp_sq_relu(sum[0][3], s.clamp_scale);
+    }
+}
+
+// Fused indirect 2-bit w2 [latent, inter] + weighted sum across top_k experts.
+kernel void m5_moe_w2_combine_u2(constant M5MoeShape &s [[buffer(0)]],
+                                 device const M5ExpertPlane *selected [[buffer(1)]],
+                                 device const float *weights [[buffer(2)]],
+                                 device const float *hidden [[buffer(3)]],
+                                 device float *mixture [[buffer(4)]],
+                                 device atomic_uint *invalid [[buffer(5)]],
+                                 device const uint *stop [[buffer(6)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    threadgroup float partials[16];
+    threadgroup float tg_w[16];
+    uint row = group.x;
+    uint token = group.y;
+    if (row >= s.latent || token >= s.count || sg >= s.top_k) return;
+    uint slot = token * s.top_k + sg;
+    device const uint *w2 = selected[slot].w2;
+    Seq2Row tile[1] = { m5_expert_row2(w2, row, s.inter, s.latent) };
+    float sum[1][1] = {};
+    if (s.inter % 512 == 0) seq2_dot<1, 1, 2>(hidden + ulong(slot) * s.inter, tile, s.inter, lane, sum);
+    else seq2_dot<1, 1, 1>(hidden + ulong(slot) * s.inter, tile, s.inter, lane, sum);
+    if (lane == 0) {
+        partials[sg] = sum[0][0];
+        tg_w[sg] = weights[slot];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane == 0) {
+        float total = 0.0f;
+        for (uint r = 0u; r < s.top_k; ++r) total = fma(partials[r], tg_w[r], total);
+        if (!isfinite(total)) atomic_fetch_or_explicit(invalid, 1u << (token & 31u), memory_order_relaxed);
+        mixture[ulong(token) * s.latent + row] = total;
+    }
+}
+
 // Indirect 3-bit w1 [inter=4096, latent=768] + fused clamped squared ReLU.
 // 4 rows per SIMD across (inter/4, count * top_k): halves L1 latent reads.
 kernel void m5_moe_w1_act(constant M5MoeShape &s [[buffer(0)]],
@@ -1739,6 +1813,103 @@ kernel void m5_moe_w2_grp(constant M5MoeShape &s [[buffer(0)]],
     else if (grp.n == 3u) m5_moe_w2_grp_run<3>(hidden, tile, grp, s, slot_out, row, lane);
     else if (grp.n == 2u) m5_moe_w2_grp_run<2>(hidden, tile, grp, s, slot_out, row, lane);
     else m5_moe_w2_grp_run<1>(hidden, tile, grp, s, slot_out, row, lane);
+}
+
+template <uint N>
+inline void m5_moe_w1_grp_u2_run(device const float *latent, thread const Seq2Row (&tile)[4],
+                                 thread const M5ExpertGroup &grp, constant M5MoeShape &s,
+                                 device float *hidden, uint row, uint lane) {
+    uint inputs[N];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i) inputs[i] = grp.slots[i] / s.top_k;
+    float sum[N][4] = {};
+    seq2_dot_at<4, N, 1>(latent, inputs, tile, s.latent, lane, sum);
+    if (lane == 0) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            device float *dst = hidden + ulong(grp.slots[i]) * s.inter + row;
+            dst[0] = m5_clamp_sq_relu(sum[i][0], s.clamp_scale);
+            dst[1] = m5_clamp_sq_relu(sum[i][1], s.clamp_scale);
+            dst[2] = m5_clamp_sq_relu(sum[i][2], s.clamp_scale);
+            dst[3] = m5_clamp_sq_relu(sum[i][3], s.clamp_scale);
+        }
+    }
+}
+
+kernel void m5_moe_w1_act_grp_u2(constant M5MoeShape &s [[buffer(0)]],
+                                 device const M5ExpertGroup *groups [[buffer(1)]],
+                                 device const uint *group_count [[buffer(2)]],
+                                 device const float *latent [[buffer(3)]],
+                                 device float *hidden [[buffer(4)]],
+                                 device const uint *stop [[buffer(5)]],
+                                 uint3 pos [[thread_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    if (*stop) return;
+    uint g = pos.y;
+    if (g >= *group_count) return;
+    uint row = (pos.x / 32u) * 4u;
+    if (row >= s.inter) return;
+    M5ExpertGroup grp = groups[g];
+    device const uint *w1 = grp.plane.w1;
+    Seq2Row tile[4] = {
+        m5_expert_row2(w1, row + 0u, s.latent, s.inter),
+        m5_expert_row2(w1, row + 1u, s.latent, s.inter),
+        m5_expert_row2(w1, row + 2u, s.latent, s.inter),
+        m5_expert_row2(w1, row + 3u, s.latent, s.inter),
+    };
+    if (grp.n == 4u) m5_moe_w1_grp_u2_run<4>(latent, tile, grp, s, hidden, row, lane);
+    else if (grp.n == 3u) m5_moe_w1_grp_u2_run<3>(latent, tile, grp, s, hidden, row, lane);
+    else if (grp.n == 2u) m5_moe_w1_grp_u2_run<2>(latent, tile, grp, s, hidden, row, lane);
+    else m5_moe_w1_grp_u2_run<1>(latent, tile, grp, s, hidden, row, lane);
+}
+
+template <uint N>
+inline void m5_moe_w2_grp_u2_run(device const float *hidden, thread const Seq2Row (&tile)[4],
+                                 thread const M5ExpertGroup &grp, constant M5MoeShape &s,
+                                 device float *slot_out, uint row, uint lane) {
+    uint inputs[N];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i) inputs[i] = grp.slots[i];
+    float sum[N][4] = {};
+    if (N == 1u && s.inter % 512u == 0u) seq2_dot_at<4, N, 2>(hidden, inputs, tile, s.inter, lane, sum);
+    else seq2_dot_at<4, N, 1>(hidden, inputs, tile, s.inter, lane, sum);
+    if (lane == 0) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            device float *dst = slot_out + ulong(grp.slots[i]) * s.latent + row;
+            dst[0] = sum[i][0];
+            dst[1] = sum[i][1];
+            dst[2] = sum[i][2];
+            dst[3] = sum[i][3];
+        }
+    }
+}
+
+kernel void m5_moe_w2_grp_u2(constant M5MoeShape &s [[buffer(0)]],
+                             device const M5ExpertGroup *groups [[buffer(1)]],
+                             device const uint *group_count [[buffer(2)]],
+                             device const float *hidden [[buffer(3)]],
+                             device float *slot_out [[buffer(4)]],
+                             device const uint *stop [[buffer(5)]],
+                             uint3 pos [[thread_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    if (*stop) return;
+    uint g = pos.y;
+    if (g >= *group_count) return;
+    uint row = (pos.x / 32u) * 4u;
+    if (row >= s.latent) return;
+    M5ExpertGroup grp = groups[g];
+    device const uint *w2 = grp.plane.w2;
+    Seq2Row tile[4] = {
+        m5_expert_row2(w2, row + 0u, s.inter, s.latent),
+        m5_expert_row2(w2, row + 1u, s.inter, s.latent),
+        m5_expert_row2(w2, row + 2u, s.inter, s.latent),
+        m5_expert_row2(w2, row + 3u, s.inter, s.latent),
+    };
+    if (grp.n == 4u) m5_moe_w2_grp_u2_run<4>(hidden, tile, grp, s, slot_out, row, lane);
+    else if (grp.n == 3u) m5_moe_w2_grp_u2_run<3>(hidden, tile, grp, s, slot_out, row, lane);
+    else if (grp.n == 2u) m5_moe_w2_grp_u2_run<2>(hidden, tile, grp, s, slot_out, row, lane);
+    else m5_moe_w2_grp_u2_run<1>(hidden, tile, grp, s, slot_out, row, lane);
 }
 
 kernel void m5_moe_reduce(constant M5MoeShape &s [[buffer(0)]],
@@ -2699,6 +2870,40 @@ inline void prefill_load_u3_tile(device const uint *w_u3,
     dst4[7] = prefill_decode_u3_4(u3 >> 12) * sc + bi;
 }
 
+inline half4 prefill_decode_u2_4(uint bits) {
+    return half4(half(bits & 3u), half((bits >> 2) & 3u),
+                 half((bits >> 4) & 3u), half((bits >> 6) & 3u));
+}
+
+// Zero-loop 64x64 2-bit g64 affine tile loader into threadgroup half[64*64] (8 KB).
+// 128 threads: each thread owns 1 row x 32 elements (2 uint32 words = 64 bits) inside 1 group-64.
+inline void prefill_load_u2_tile(device const uint *w_u2,
+                                 device const ushort *scales,
+                                 device const ushort *biases,
+                                 threadgroup half *W_tg,
+                                 int n0, int k, uint N, uint K, uint tid) {
+    uint G = K >> 6;
+    uint g = uint(k) >> 6;
+    uint r_local = tid >> 1;  // 0..63
+    uint half_g  = tid & 1u;  // 0 (cols 0..31) or 1 (cols 32..63)
+    uint row_g = min(uint(n0) + r_local, N - 1u);
+    ulong w_off = ulong(row_g) * (K >> 4) + ulong(uint(k) >> 4) + ulong(half_g) * 2u;
+    uint w0 = w_u2[w_off + 0u];
+    uint w1 = w_u2[w_off + 1u];
+    ulong sb_idx = ulong(row_g) * G + g;
+    half sc = half(as_type<bfloat>(scales[sb_idx]));
+    half bi = half(as_type<bfloat>(biases[sb_idx]));
+    threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_local * 64u + half_g * 32u);
+    dst4[0] = prefill_decode_u2_4(w0)       * sc + bi;
+    dst4[1] = prefill_decode_u2_4(w0 >> 8)  * sc + bi;
+    dst4[2] = prefill_decode_u2_4(w0 >> 16) * sc + bi;
+    dst4[3] = prefill_decode_u2_4(w0 >> 24) * sc + bi;
+    dst4[4] = prefill_decode_u2_4(w1)       * sc + bi;
+    dst4[5] = prefill_decode_u2_4(w1 >> 8)  * sc + bi;
+    dst4[6] = prefill_decode_u2_4(w1 >> 16) * sc + bi;
+    dst4[7] = prefill_decode_u2_4(w1 >> 24) * sc + bi;
+}
+
 #if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 // Double-buffered Metal 4.1 NAX BF16 GEMM (BM=64, BN=64, BK=64, NSG=4).
 kernel void m5_prefill_bf16_nax(device half *x_h [[buffer(0)]],
@@ -2825,9 +3030,9 @@ kernel void m5_prefill_q8_nax_act(device half *x_h [[buffer(0)]],
     }
 }
 
-// Double-buffered Metal 4.1 NAX 3-bit g64 Grouped MoE w1 + clamped squared ReLU -> half!
-// Templated on BM (16 / 32 / 64) so sparse & medium experts never waste 4x padded NAX FLOPs.
-template <int BM>
+// Double-buffered Metal 4.1 NAX 2/3-bit g64 Grouped MoE w1 + clamped squared ReLU -> half!
+// Templated on BM (16 / 32 / 64) and Bits (2 / 3).
+template <int BM, int Bits>
 inline void m5_prefill_moe_w1_nax_impl(device half *x_h,
                                        device const M5ExpertPlane *table,
                                        device const PrefillMoeTile *tiles,
@@ -2850,7 +3055,7 @@ inline void m5_prefill_moe_w1_nax_impl(device half *x_h,
     if (n_rem <= 0 || m_len <= 0) return;
 
     device const uint *w1 = table[tile.expert_id].w1;
-    ulong w_words = ulong(p.inter) * ((p.latent >> 5) * 3u);
+    ulong w_words = ulong(p.inter) * ((p.latent >> 5) * uint(Bits));
     ulong p_count = ulong(p.inter) * (p.latent >> 6);
     device const ushort *sc = reinterpret_cast<device const ushort *>(w1 + w_words);
     device const ushort *bi = sc + p_count;
@@ -2868,7 +3073,8 @@ inline void m5_prefill_moe_w1_nax_impl(device half *x_h,
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
 
-    prefill_load_u3_tile(w1, sc, bi, W0, n0, 0, p.inter, p.latent, tid);
+    if constexpr (Bits == 2) prefill_load_u2_tile(w1, sc, bi, W0, n0, 0, p.inter, p.latent, tid);
+    else prefill_load_u3_tile(w1, sc, bi, W0, n0, 0, p.inter, p.latent, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int buf = 0;
@@ -2879,7 +3085,8 @@ inline void m5_prefill_moe_w1_nax_impl(device half *x_h,
         else          op.run(tA, tW1, acc);
         int next_k = k + BK;
         if (next_k < K) {
-            prefill_load_u3_tile(w1, sc, bi, buf == 0 ? W1 : W0, n0, next_k, p.inter, p.latent, tid);
+            if constexpr (Bits == 2) prefill_load_u2_tile(w1, sc, bi, buf == 0 ? W1 : W0, n0, next_k, p.inter, p.latent, tid);
+            else prefill_load_u3_tile(w1, sc, bi, buf == 0 ? W1 : W0, n0, next_k, p.inter, p.latent, tid);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             buf ^= 1;
         }
@@ -2916,7 +3123,7 @@ kernel void m5_prefill_moe_w1_nax_m16(device half *x_h [[buffer(0)]],
                                       uint2 tgid [[threadgroup_position_in_grid]],
                                       uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint smem[4096];
-    m5_prefill_moe_w1_nax_impl<16>(x_h, table, tiles, h_out, p, smem, tgid, tid);
+    m5_prefill_moe_w1_nax_impl<16, 3>(x_h, table, tiles, h_out, p, smem, tgid, tid);
 }
 
 kernel void m5_prefill_moe_w1_nax_m32(device half *x_h [[buffer(0)]],
@@ -2927,7 +3134,7 @@ kernel void m5_prefill_moe_w1_nax_m32(device half *x_h [[buffer(0)]],
                                       uint2 tgid [[threadgroup_position_in_grid]],
                                       uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint smem[4096];
-    m5_prefill_moe_w1_nax_impl<32>(x_h, table, tiles, h_out, p, smem, tgid, tid);
+    m5_prefill_moe_w1_nax_impl<32, 3>(x_h, table, tiles, h_out, p, smem, tgid, tid);
 }
 
 kernel void m5_prefill_moe_w1_nax(device half *x_h [[buffer(0)]],
@@ -2938,11 +3145,44 @@ kernel void m5_prefill_moe_w1_nax(device half *x_h [[buffer(0)]],
                                   uint2 tgid [[threadgroup_position_in_grid]],
                                   uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint smem[4096];
-    m5_prefill_moe_w1_nax_impl<64>(x_h, table, tiles, h_out, p, smem, tgid, tid);
+    m5_prefill_moe_w1_nax_impl<64, 3>(x_h, table, tiles, h_out, p, smem, tgid, tid);
 }
 
-// Double-buffered Metal 4.1 NAX 3-bit g64 Grouped MoE w2 -> float!
-template <int BM>
+kernel void m5_prefill_moe_w1_u2_nax_m16(device half *x_h [[buffer(0)]],
+                                         device const M5ExpertPlane *table [[buffer(1)]],
+                                         device const PrefillMoeTile *tiles [[buffer(2)]],
+                                         device half *h_out [[buffer(3)]],
+                                         constant M5PrefillMoeParams &p [[buffer(4)]],
+                                         uint2 tgid [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m5_prefill_moe_w1_nax_impl<16, 2>(x_h, table, tiles, h_out, p, smem, tgid, tid);
+}
+
+kernel void m5_prefill_moe_w1_u2_nax_m32(device half *x_h [[buffer(0)]],
+                                         device const M5ExpertPlane *table [[buffer(1)]],
+                                         device const PrefillMoeTile *tiles [[buffer(2)]],
+                                         device half *h_out [[buffer(3)]],
+                                         constant M5PrefillMoeParams &p [[buffer(4)]],
+                                         uint2 tgid [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m5_prefill_moe_w1_nax_impl<32, 2>(x_h, table, tiles, h_out, p, smem, tgid, tid);
+}
+
+kernel void m5_prefill_moe_w1_u2_nax(device half *x_h [[buffer(0)]],
+                                     device const M5ExpertPlane *table [[buffer(1)]],
+                                     device const PrefillMoeTile *tiles [[buffer(2)]],
+                                     device half *h_out [[buffer(3)]],
+                                     constant M5PrefillMoeParams &p [[buffer(4)]],
+                                     uint2 tgid [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m5_prefill_moe_w1_nax_impl<64, 2>(x_h, table, tiles, h_out, p, smem, tgid, tid);
+}
+
+// Double-buffered Metal 4.1 NAX 2/3-bit g64 Grouped MoE w2 -> float!
+template <int BM, int Bits>
 inline void m5_prefill_moe_w2_nax_impl(device half *h_in,
                                        device const M5ExpertPlane *table,
                                        device const PrefillMoeTile *tiles,
@@ -2962,7 +3202,7 @@ inline void m5_prefill_moe_w2_nax_impl(device half *h_in,
     if (n_rem <= 0 || m_len <= 0) return;
 
     device const uint *w2 = table[tile.expert_id].w2;
-    ulong w_words = ulong(p.latent) * ((p.inter >> 5) * 3u);
+    ulong w_words = ulong(p.latent) * ((p.inter >> 5) * uint(Bits));
     ulong p_count = ulong(p.latent) * (p.inter >> 6);
     device const ushort *sc = reinterpret_cast<device const ushort *>(w2 + w_words);
     device const ushort *bi = sc + p_count;
@@ -2980,7 +3220,8 @@ inline void m5_prefill_moe_w2_nax_impl(device half *h_in,
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
 
-    prefill_load_u3_tile(w2, sc, bi, W_tg[0], n0, 0, p.latent, p.inter, tid);
+    if constexpr (Bits == 2) prefill_load_u2_tile(w2, sc, bi, W_tg[0], n0, 0, p.latent, p.inter, tid);
+    else prefill_load_u3_tile(w2, sc, bi, W_tg[0], n0, 0, p.latent, p.inter, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int buf = 0;
@@ -2991,7 +3232,8 @@ inline void m5_prefill_moe_w2_nax_impl(device half *h_in,
         else          op.run(tA, tW1, acc);
         int next_k = k + BK;
         if (next_k < K) {
-            prefill_load_u3_tile(w2, sc, bi, W_tg[buf ^ 1], n0, next_k, p.latent, p.inter, tid);
+            if constexpr (Bits == 2) prefill_load_u2_tile(w2, sc, bi, W_tg[buf ^ 1], n0, next_k, p.latent, p.inter, tid);
+            else prefill_load_u3_tile(w2, sc, bi, W_tg[buf ^ 1], n0, next_k, p.latent, p.inter, tid);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             buf ^= 1;
         }
@@ -3010,7 +3252,7 @@ kernel void m5_prefill_moe_w2_nax_m16(device half *h_in [[buffer(0)]],
                                       uint2 tgid [[threadgroup_position_in_grid]],
                                       uint tid [[thread_index_in_threadgroup]]) {
     threadgroup half W_tg[2][64 * 64];
-    m5_prefill_moe_w2_nax_impl<16>(h_in, table, tiles, out, p, W_tg, tgid, tid);
+    m5_prefill_moe_w2_nax_impl<16, 3>(h_in, table, tiles, out, p, W_tg, tgid, tid);
 }
 
 kernel void m5_prefill_moe_w2_nax_m32(device half *h_in [[buffer(0)]],
@@ -3021,7 +3263,7 @@ kernel void m5_prefill_moe_w2_nax_m32(device half *h_in [[buffer(0)]],
                                       uint2 tgid [[threadgroup_position_in_grid]],
                                       uint tid [[thread_index_in_threadgroup]]) {
     threadgroup half W_tg[2][64 * 64];
-    m5_prefill_moe_w2_nax_impl<32>(h_in, table, tiles, out, p, W_tg, tgid, tid);
+    m5_prefill_moe_w2_nax_impl<32, 3>(h_in, table, tiles, out, p, W_tg, tgid, tid);
 }
 
 kernel void m5_prefill_moe_w2_nax(device half *h_in [[buffer(0)]],
@@ -3032,7 +3274,40 @@ kernel void m5_prefill_moe_w2_nax(device half *h_in [[buffer(0)]],
                                   uint2 tgid [[threadgroup_position_in_grid]],
                                   uint tid [[thread_index_in_threadgroup]]) {
     threadgroup half W_tg[2][64 * 64];
-    m5_prefill_moe_w2_nax_impl<64>(h_in, table, tiles, out, p, W_tg, tgid, tid);
+    m5_prefill_moe_w2_nax_impl<64, 3>(h_in, table, tiles, out, p, W_tg, tgid, tid);
+}
+
+kernel void m5_prefill_moe_w2_u2_nax_m16(device half *h_in [[buffer(0)]],
+                                         device const M5ExpertPlane *table [[buffer(1)]],
+                                         device const PrefillMoeTile *tiles [[buffer(2)]],
+                                         device float *out [[buffer(3)]],
+                                         constant M5PrefillMoeParams &p [[buffer(4)]],
+                                         uint2 tgid [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half W_tg[2][64 * 64];
+    m5_prefill_moe_w2_nax_impl<16, 2>(h_in, table, tiles, out, p, W_tg, tgid, tid);
+}
+
+kernel void m5_prefill_moe_w2_u2_nax_m32(device half *h_in [[buffer(0)]],
+                                         device const M5ExpertPlane *table [[buffer(1)]],
+                                         device const PrefillMoeTile *tiles [[buffer(2)]],
+                                         device float *out [[buffer(3)]],
+                                         constant M5PrefillMoeParams &p [[buffer(4)]],
+                                         uint2 tgid [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half W_tg[2][64 * 64];
+    m5_prefill_moe_w2_nax_impl<32, 2>(h_in, table, tiles, out, p, W_tg, tgid, tid);
+}
+
+kernel void m5_prefill_moe_w2_u2_nax(device half *h_in [[buffer(0)]],
+                                     device const M5ExpertPlane *table [[buffer(1)]],
+                                     device const PrefillMoeTile *tiles [[buffer(2)]],
+                                     device float *out [[buffer(3)]],
+                                     constant M5PrefillMoeParams &p [[buffer(4)]],
+                                     uint2 tgid [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half W_tg[2][64 * 64];
+    m5_prefill_moe_w2_nax_impl<64, 2>(h_in, table, tiles, out, p, W_tg, tgid, tid);
 }
 
 // ---------------------------------------------------------------------------
@@ -3356,7 +3631,7 @@ kernel void m5_prefill_q8_nax_act(device half *x_h [[buffer(0)]],
     }
 }
 
-template <int BM>
+template <int BM, int Bits>
 inline void m3_m5_prefill_moe_w1_impl(device half *x_h,
                                       device const M5ExpertPlane *table,
                                       device const PrefillMoeTile *tiles,
@@ -3380,7 +3655,7 @@ inline void m3_m5_prefill_moe_w1_impl(device half *x_h,
     if (n_rem <= 0 || m_len <= 0) return;
 
     device const uint *w1 = table[tile.expert_id].w1;
-    ulong w_words = ulong(p.inter) * ((p.latent >> 5) * 3u);
+    ulong w_words = ulong(p.inter) * ((p.latent >> 5) * uint(Bits));
     ulong p_count = ulong(p.inter) * (p.latent >> 6);
     device const ushort *sc = reinterpret_cast<device const ushort *>(w1 + w_words);
     device const ushort *bi = sc + p_count;
@@ -3396,7 +3671,8 @@ inline void m3_m5_prefill_moe_w1_impl(device half *x_h,
     int K = int(p.latent);
     for (int k = 0; k < K; k += 64) {
         m3_load_a_tile_bm<BM>(x_h, A_tg, m0, m_len, k, p.latent, tid);
-        prefill_load_u3_tile(w1, sc, bi, W_tg, n0, k, p.inter, p.latent, tid);
+        if constexpr (Bits == 2) prefill_load_u2_tile(w1, sc, bi, W_tg, n0, k, p.inter, p.latent, tid);
+        else prefill_load_u3_tile(w1, sc, bi, W_tg, n0, k, p.inter, p.latent, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         m3_mma_bm_64<BM>(A_tg, W_tg, acc, sg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3436,7 +3712,7 @@ kernel void m5_prefill_moe_w1_nax_m16(device half *x_h [[buffer(0)]],
                                       uint tid [[thread_index_in_threadgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint smem[4096];
-    m3_m5_prefill_moe_w1_impl<16>(x_h, table, tiles, h_out, p, smem, tgid, tid, sg);
+    m3_m5_prefill_moe_w1_impl<16, 3>(x_h, table, tiles, h_out, p, smem, tgid, tid, sg);
 }
 
 kernel void m5_prefill_moe_w1_nax_m32(device half *x_h [[buffer(0)]],
@@ -3448,7 +3724,7 @@ kernel void m5_prefill_moe_w1_nax_m32(device half *x_h [[buffer(0)]],
                                       uint tid [[thread_index_in_threadgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint smem[4096];
-    m3_m5_prefill_moe_w1_impl<32>(x_h, table, tiles, h_out, p, smem, tgid, tid, sg);
+    m3_m5_prefill_moe_w1_impl<32, 3>(x_h, table, tiles, h_out, p, smem, tgid, tid, sg);
 }
 
 kernel void m5_prefill_moe_w1_nax(device half *x_h [[buffer(0)]],
@@ -3460,10 +3736,46 @@ kernel void m5_prefill_moe_w1_nax(device half *x_h [[buffer(0)]],
                                   uint tid [[thread_index_in_threadgroup]],
                                   uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint smem[4096];
-    m3_m5_prefill_moe_w1_impl<64>(x_h, table, tiles, h_out, p, smem, tgid, tid, sg);
+    m3_m5_prefill_moe_w1_impl<64, 3>(x_h, table, tiles, h_out, p, smem, tgid, tid, sg);
 }
 
-template <int BM>
+kernel void m5_prefill_moe_w1_u2_nax_m16(device half *x_h [[buffer(0)]],
+                                         device const M5ExpertPlane *table [[buffer(1)]],
+                                         device const PrefillMoeTile *tiles [[buffer(2)]],
+                                         device half *h_out [[buffer(3)]],
+                                         constant M5PrefillMoeParams &p [[buffer(4)]],
+                                         uint2 tgid [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m3_m5_prefill_moe_w1_impl<16, 2>(x_h, table, tiles, h_out, p, smem, tgid, tid, sg);
+}
+
+kernel void m5_prefill_moe_w1_u2_nax_m32(device half *x_h [[buffer(0)]],
+                                         device const M5ExpertPlane *table [[buffer(1)]],
+                                         device const PrefillMoeTile *tiles [[buffer(2)]],
+                                         device half *h_out [[buffer(3)]],
+                                         constant M5PrefillMoeParams &p [[buffer(4)]],
+                                         uint2 tgid [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m3_m5_prefill_moe_w1_impl<32, 2>(x_h, table, tiles, h_out, p, smem, tgid, tid, sg);
+}
+
+kernel void m5_prefill_moe_w1_u2_nax(device half *x_h [[buffer(0)]],
+                                     device const M5ExpertPlane *table [[buffer(1)]],
+                                     device const PrefillMoeTile *tiles [[buffer(2)]],
+                                     device half *h_out [[buffer(3)]],
+                                     constant M5PrefillMoeParams &p [[buffer(4)]],
+                                     uint2 tgid [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m3_m5_prefill_moe_w1_impl<64, 2>(x_h, table, tiles, h_out, p, smem, tgid, tid, sg);
+}
+
+template <int BM, int Bits>
 inline void m3_m5_prefill_moe_w2_impl(device half *h_in,
                                       device const M5ExpertPlane *table,
                                       device const PrefillMoeTile *tiles,
@@ -3487,7 +3799,7 @@ inline void m3_m5_prefill_moe_w2_impl(device half *h_in,
     if (n_rem <= 0 || m_len <= 0) return;
 
     device const uint *w2 = table[tile.expert_id].w2;
-    ulong w_words = ulong(p.latent) * ((p.inter >> 5) * 3u);
+    ulong w_words = ulong(p.latent) * ((p.inter >> 5) * uint(Bits));
     ulong p_count = ulong(p.latent) * (p.inter >> 6);
     device const ushort *sc = reinterpret_cast<device const ushort *>(w2 + w_words);
     device const ushort *bi = sc + p_count;
@@ -3503,7 +3815,8 @@ inline void m3_m5_prefill_moe_w2_impl(device half *h_in,
     int K = int(p.inter);
     for (int k = 0; k < K; k += 64) {
         m3_load_a_tile_bm<BM>(h_in, A_tg, m0, m_len, k, p.inter, tid);
-        prefill_load_u3_tile(w2, sc, bi, W_tg, n0, k, p.latent, p.inter, tid);
+        if constexpr (Bits == 2) prefill_load_u2_tile(w2, sc, bi, W_tg, n0, k, p.latent, p.inter, tid);
+        else prefill_load_u3_tile(w2, sc, bi, W_tg, n0, k, p.latent, p.inter, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         m3_mma_bm_64<BM>(A_tg, W_tg, acc, sg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3537,7 +3850,7 @@ kernel void m5_prefill_moe_w2_nax_m16(device half *h_in [[buffer(0)]],
                                       uint tid [[thread_index_in_threadgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint smem[4096];
-    m3_m5_prefill_moe_w2_impl<16>(h_in, table, tiles, out, p, smem, tgid, tid, sg);
+    m3_m5_prefill_moe_w2_impl<16, 3>(h_in, table, tiles, out, p, smem, tgid, tid, sg);
 }
 
 kernel void m5_prefill_moe_w2_nax_m32(device half *h_in [[buffer(0)]],
@@ -3549,7 +3862,7 @@ kernel void m5_prefill_moe_w2_nax_m32(device half *h_in [[buffer(0)]],
                                       uint tid [[thread_index_in_threadgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint smem[4096];
-    m3_m5_prefill_moe_w2_impl<32>(h_in, table, tiles, out, p, smem, tgid, tid, sg);
+    m3_m5_prefill_moe_w2_impl<32, 3>(h_in, table, tiles, out, p, smem, tgid, tid, sg);
 }
 
 kernel void m5_prefill_moe_w2_nax(device half *h_in [[buffer(0)]],
@@ -3561,7 +3874,43 @@ kernel void m5_prefill_moe_w2_nax(device half *h_in [[buffer(0)]],
                                   uint tid [[thread_index_in_threadgroup]],
                                   uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint smem[4096];
-    m3_m5_prefill_moe_w2_impl<64>(h_in, table, tiles, out, p, smem, tgid, tid, sg);
+    m3_m5_prefill_moe_w2_impl<64, 3>(h_in, table, tiles, out, p, smem, tgid, tid, sg);
+}
+
+kernel void m5_prefill_moe_w2_u2_nax_m16(device half *h_in [[buffer(0)]],
+                                         device const M5ExpertPlane *table [[buffer(1)]],
+                                         device const PrefillMoeTile *tiles [[buffer(2)]],
+                                         device float *out [[buffer(3)]],
+                                         constant M5PrefillMoeParams &p [[buffer(4)]],
+                                         uint2 tgid [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m3_m5_prefill_moe_w2_impl<16, 2>(h_in, table, tiles, out, p, smem, tgid, tid, sg);
+}
+
+kernel void m5_prefill_moe_w2_u2_nax_m32(device half *h_in [[buffer(0)]],
+                                         device const M5ExpertPlane *table [[buffer(1)]],
+                                         device const PrefillMoeTile *tiles [[buffer(2)]],
+                                         device float *out [[buffer(3)]],
+                                         constant M5PrefillMoeParams &p [[buffer(4)]],
+                                         uint2 tgid [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m3_m5_prefill_moe_w2_impl<32, 2>(h_in, table, tiles, out, p, smem, tgid, tid, sg);
+}
+
+kernel void m5_prefill_moe_w2_u2_nax(device half *h_in [[buffer(0)]],
+                                     device const M5ExpertPlane *table [[buffer(1)]],
+                                     device const PrefillMoeTile *tiles [[buffer(2)]],
+                                     device float *out [[buffer(3)]],
+                                     constant M5PrefillMoeParams &p [[buffer(4)]],
+                                     uint2 tgid [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m3_m5_prefill_moe_w2_impl<64, 2>(h_in, table, tiles, out, p, smem, tgid, tid, sg);
 }
 
 inline void m3_m5_rescale_chunk(thread simdgroup_float8x8 (&o)[4],

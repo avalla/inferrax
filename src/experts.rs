@@ -226,6 +226,37 @@ impl ExpertCache {
         Some(ExpertBuffer::from_slab(slab, slab_id, 0, bytes, self.free_return.clone()))
     }
 
+    pub(crate) fn preflight_slab(&mut self, gpu: &Linear) -> Result<(), String> {
+        if self.slab_bytes == 0 {
+            return Err("expert cache budget is below the 64 MiB minimum required for slabbed GPU execution".into());
+        }
+        if self.has_unslabbed {
+            return Err("expert cache fell back to unslabbed storage".into());
+        }
+        if !self.slabs.is_empty() {
+            return Ok(());
+        }
+        if let Some(slab) = gpu.alloc_slab(self.slab_bytes) {
+            self.slab_handles.push(slab.handle_ptr());
+            self.slabs.push(slab);
+            self.slab_cursor = 0;
+            return Ok(());
+        }
+        if self.slab_bytes > (64 << 20) {
+            if let Some(slab) = gpu.alloc_slab(64 << 20) {
+                self.slab_bytes = 64 << 20;
+                self.slab_handles.push(slab.handle_ptr());
+                self.slabs.push(slab);
+                self.slab_cursor = 0;
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "failed to allocate initial {} MiB Metal expert cache slab — lower --expert-cache-mib or close other GPU-heavy apps",
+            self.slab_bytes >> 20
+        ))
+    }
+
     pub(crate) fn uses_slabs(&self) -> bool {
         self.slab_bytes != 0 && !self.has_unslabbed && !self.slab_handles.is_empty()
     }
@@ -330,13 +361,45 @@ impl ExpertCache {
             self.resume_at_hit = self.counters.hits.saturating_add(128);
             result?;
         }
+        let mut storage = storage.or_else(|| direct.and_then(|(gpu, _, _, _, _)| {
+            self.alloc_slab_slice(gpu, bytes)
+        }));
+        // If slab allocation failed because GPU wired memory hit an OS cap while
+        // existing slabs are already allocated, clamp our budget to the live slab
+        // pool and evict LRU entries to recycle a slice instead of falling back to
+        // unslabbed buffers (which would permanently disable slabbed MoE execution).
+        if storage.is_none()
+            && direct.is_some()
+            && self.slab_bytes > 0
+            && bytes <= self.slab_bytes
+            && bytes.is_multiple_of(256)
+            && !self.slabs.is_empty()
+        {
+            let slab_cap = self.slabs.len().saturating_mul(self.slab_bytes);
+            if self.budget > slab_cap {
+                self.budget = slab_cap;
+            }
+            while storage.is_none() && (self.queues[0].head != LRU_NONE || self.queues[1].head != LRU_NONE) {
+                let victim = if self.queues[0].head != LRU_NONE { self.queues[0].head } else { self.queues[1].head } as usize;
+                let result = self.resolve(victim);
+                let old = self.remove(victim);
+                self.counters.evictions += 1;
+                if let Some(Payload::Metal(buffer)) = old.filter(|payload| payload.len() == bytes) {
+                    storage = Some(buffer);
+                }
+                result?;
+                if storage.is_none() {
+                    if let Some((gpu, _, _, _, _)) = direct {
+                        storage = self.alloc_slab_slice(gpu, bytes);
+                    }
+                }
+            }
+        }
         let storage = storage.or_else(|| direct.and_then(|(gpu, w, p, _, has_bias)| {
-            self.alloc_slab_slice(gpu, bytes).or_else(|| {
-                if !has_bias { return None; }
-                let buf = gpu.expert_storage(w, p)?;
-                if !buf.is_slabbed() { self.has_unslabbed = true; }
-                Some(buf)
-            })
+            if !has_bias { return None; }
+            let buf = gpu.expert_storage(w, p)?;
+            if !buf.is_slabbed() { self.has_unslabbed = true; }
+            Some(buf)
         }));
         let lane_bytes = direct.map_or(0, |(_, w, _, lanes, _)| if lanes { w } else { 0 });
         let (result, receiver) = mpsc::channel();
