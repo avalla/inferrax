@@ -1453,7 +1453,6 @@ fn qwen4_batched_prefill_oq4e_8bit_g128_and_unsloth_5bit_down_match_serial() {
     #[derive(Clone, Copy)]
     enum Variant { Oq4eG128Shared, Unsloth5BitDown }
 
-    let metal_3 = std::env::var("EMLX_METAL_VERSION").is_ok_and(|v| v.starts_with('3'));
     for variant in [Variant::Oq4eG128Shared, Variant::Unsloth5BitDown] {
         let f = Fixture::build(false, true);
         let mut cfg: Value = serde_json::from_slice(&fs::read(f.0.join("config.json")).unwrap()).unwrap();
@@ -1640,13 +1639,11 @@ fn qwen4_batched_prefill_oq4e_8bit_g128_and_unsloth_5bit_down_match_serial() {
         let prefill_waits = warm.metal_waits() - before_waits;
         assert_sequence(&evs, "p", &ref_tokens);
 
-        if !metal_3 {
-            // Metal 4.0 and 4.1 must take the layer-major batched prefill path (<= 20 waits for
-            // 64-token prompt + 2 decode steps, vs > 100 waits if prefill were skipped!).
-            assert!(
-                prefill_waits <= 25,
-                "expected layer-major batched prefill (<= 25 waits), got {prefill_waits}"
-            );
-        }
+        // Metal 3.2 (simdgroup_matrix), 4.0, and 4.1 must ALL take the layer-major batched prefill
+        // path (<= 25 waits for 64-token prompt + 2 decode steps, vs > 100 waits if prefill were skipped!).
+        assert!(
+            prefill_waits <= 25,
+            "expected layer-major batched prefill (<= 25 waits), got {prefill_waits}"
+        );
     }
 }

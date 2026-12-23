@@ -420,7 +420,7 @@ static bool prefill_encode_proj(id<MTLComputeCommandEncoder> enc, EmlxPrefillAre
 bool emlx_prefill_supported(void *handle) {
     @autoreleasepool {
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
-        if (!linear || !linear->has_metal40) return false;
+        if (!linear) return false;
         EmlxPrefillArena *a = (EmlxPrefillArena *)linear->prefill_arena;
         if (!a) {
             a = [EmlxPrefillArena new];

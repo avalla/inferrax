@@ -602,7 +602,7 @@ kernel void q35_dense_k4(device const float *x [[buffer(0)]],
     else q35_dense_k4_run<1>(x, w, y, s, row, lane, sg, partials);
 }
 
-#if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+#if __METAL_VERSION__ >= 310
 // Double-buffered 64x64 2-bit group-128 affine tile loader into threadgroup half[64*64] (8 KB).
 // 128 threads (NSG=4): each thread loads 2 rows x 1 uint word (16 2-bit weights!) + 1 scale/bias!
 inline void q35_load_u2_g128_tile(device const uint *w_u2,
@@ -632,6 +632,7 @@ inline void q35_load_u2_g128_tile(device const uint *w_u2,
     }
 }
 
+#if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 // Hardware Metal 4.1 Double-Buffered Hybrid TG-Dequant + FP16 NAX 2-bit g128 GEMM!
 // BM=64, BN=64, BK=64, NSG=4 (128 threads), 16 KB double-buffered W_tg[2][64*64].
 kernel void q35_q2_g128_nax(device half *x_h [[buffer(0)]],
@@ -755,4 +756,79 @@ kernel void q35_q2_g128_swiglu_nax(device half *x_h [[buffer(0)]],
         y + ulong(m0) * p.rows + n0, dextents<int, 2>(n_rem, m_len), array<int, 2>{1, int(p.rows)});
     acc_g.store(tY);
 }
-#endif // __METAL_VERSION__ >= 400
+#else
+// Metal 3 (macOS 15 / Apple7-9) hardware simdgroup_matrix (8x8) 2-bit g128 GEMM & fused SwiGLU!
+kernel void q35_q2_g128_nax(device half *x_h [[buffer(0)]],
+                            device const uint *w_u2 [[buffer(1)]],
+                            device const ushort *scales [[buffer(2)]],
+                            device const ushort *biases [[buffer(3)]],
+                            device float *y [[buffer(4)]],
+                            constant Q35ProjShape &p [[buffer(5)]],
+                            uint2 tgid [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    threadgroup half *A_tg = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *W_tg = reinterpret_cast<threadgroup half *>(smem + 2048);
+
+    int n0 = int(tgid.x) * 64;
+    int n_rem = min(64, int(p.rows) - n0);
+    int m0 = int(tgid.y) * 64;
+    int m_len = min(64, int(p.count) - m0);
+    if (n_rem <= 0 || m_len <= 0) return;
+
+    simdgroup_float8x8 acc[4][4];
+    m3_zero_acc(acc);
+    int K = int(p.cols);
+    for (int k = 0; k < K; k += 64) {
+        m3_load_a_tile(x_h, A_tg, m0, m_len, k, p.cols, tid);
+        q35_load_u2_g128_tile(w_u2, scales, biases, W_tg, n0, k, p.rows, p.cols, p.fmt, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        m3_mma_64x64(A_tg, W_tg, acc, sg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    m3_store_f32_64x64(acc, reinterpret_cast<threadgroup float *>(smem), y, m0, m_len, n0, n_rem, p.rows, sg, tid);
+}
+
+kernel void q35_q2_g128_swiglu_nax(device half *x_h [[buffer(0)]],
+                                   device const uint *wg [[buffer(1)]],
+                                   device const ushort *sg_buf [[buffer(2)]],
+                                   device const ushort *bg [[buffer(3)]],
+                                   device const uint *wu [[buffer(4)]],
+                                   device const ushort *su [[buffer(5)]],
+                                   device const ushort *bu [[buffer(6)]],
+                                   device float *y [[buffer(7)]],
+                                   constant Q35ProjShape &p [[buffer(8)]],
+                                   uint2 tgid [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    threadgroup half *A_tg = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *W_tg = reinterpret_cast<threadgroup half *>(smem + 2048);
+
+    int n0 = int(tgid.x) * 64;
+    int n_rem = min(64, int(p.rows) - n0);
+    int m0 = int(tgid.y) * 64;
+    int m_len = min(64, int(p.count) - m0);
+    if (n_rem <= 0 || m_len <= 0) return;
+
+    simdgroup_float8x8 acc_g[4][4], acc_u[4][4];
+    m3_zero_acc(acc_g);
+    m3_zero_acc(acc_u);
+    int K = int(p.cols);
+    for (int k = 0; k < K; k += 64) {
+        m3_load_a_tile(x_h, A_tg, m0, m_len, k, p.cols, tid);
+        q35_load_u2_g128_tile(wg, sg_buf, bg, W_tg, n0, k, p.rows, p.cols, p.fmt, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        m3_mma_64x64(A_tg, W_tg, acc_g, sg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        q35_load_u2_g128_tile(wu, su, bu, W_tg, n0, k, p.rows, p.cols, p.fmt, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        m3_mma_64x64(A_tg, W_tg, acc_u, sg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    m3_store_swiglu_f32_64x64(acc_g, acc_u, smem, y, m0, m_len, n0, n_rem, p.rows, sg, tid);
+}
+#endif // __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+#endif // __METAL_VERSION__ >= 310

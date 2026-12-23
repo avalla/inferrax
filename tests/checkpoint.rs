@@ -701,3 +701,25 @@ fn resolves_unprefixed_per_layer_quantization_overrides_for_vlm_checkpoints() {
     assert_eq!(row5.len(), 64);
     assert!(row5.iter().all(|&v| (v - 2.0).abs() < 1e-6));
 }
+
+#[test]
+fn opens_huggingface_cache_symlinked_shards() {
+    use std::os::unix::fs::symlink;
+    let blobs = Fixture::new();
+    blobs.shard(
+        "blob_deadbeef",
+        json!({"w.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[0,8]}}),
+        &[1.5_f32, -2.5].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>(),
+    );
+    let snap = Fixture::new();
+    snap.json("config.json", json!({}));
+    symlink(blobs.0.join("blob_deadbeef"), snap.0.join("model.safetensors")).unwrap();
+    let c = snap.open().unwrap();
+    assert_eq!(c.row("w", 0).unwrap(), vec![1.5, -2.5]);
+
+    // Symlink to a directory must still be rejected.
+    let bad = Fixture::new();
+    bad.json("config.json", json!({}));
+    symlink(&blobs.0, bad.0.join("model.safetensors")).unwrap();
+    assert!(bad.open().err().unwrap().contains("not a regular SafeTensors file"));
+}

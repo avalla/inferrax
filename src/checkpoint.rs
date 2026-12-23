@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs::File;
 use std::ops::Range;
 use std::path::{Component, Path};
 use std::rc::Rc;
@@ -186,11 +186,13 @@ impl Checkpoint {
         let mut sources = Vec::new();
         for file in files {
             let path = dir.join(&file);
-            let meta = fs::symlink_metadata(&path).map_err(|e| format!("{file}: {e}"))?;
+            // Follow symlinks (e.g. Hugging Face hub `snapshots/<rev> -> ../../blobs/<hash>`)
+            // and check `fstat` on the open descriptor to ensure the target is a regular file.
+            let source = File::open(&path).map_err(|e| format!("{file}: {e}"))?;
+            let meta = source.metadata().map_err(|e| format!("{file}: {e}"))?;
             if !meta.is_file() || meta.len() < 8 {
                 return Err(format!("not a regular SafeTensors file: {file}"));
             }
-            let source = File::open(&path).map_err(|e| format!("{file}: {e}"))?;
             // SAFETY: immutable model shards, mapped privately read-only. The map
             // is retained for every range, and no raw view escapes Checkpoint.
             let mmap = unsafe { MmapOptions::new().map_copy_read_only(&source) }

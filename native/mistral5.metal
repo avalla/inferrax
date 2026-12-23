@@ -2640,7 +2640,7 @@ kernel void m5_prefill_moe_select(constant M5MoeShape &s [[buffer(0)]],
     }
 }
 
-#if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+#if __METAL_VERSION__ >= 310
 inline void prefill_load_bf16_tile(device const ushort *w_bf16,
                                    threadgroup half *W_tg,
                                    int n0, int k, uint N, uint K, uint tid) {
@@ -2699,6 +2699,7 @@ inline void prefill_load_u3_tile(device const uint *w_u3,
     dst4[7] = prefill_decode_u3_4(u3 >> 12) * sc + bi;
 }
 
+#if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 // Double-buffered Metal 4.1 NAX BF16 GEMM (BM=64, BN=64, BK=64, NSG=4).
 kernel void m5_prefill_bf16_nax(device half *x_h [[buffer(0)]],
                                 device const ushort *w_bf16 [[buffer(1)]],
@@ -3215,7 +3216,572 @@ kernel void m5_prefill_mqa_sparse_nax(constant M5MqaShape &s [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
-#endif // __METAL_VERSION__ >= 400
+#else
+// Metal 3 (macOS 15 / Apple7-9) hardware simdgroup_matrix (8x8) batched prefill for Mistral 5!
+template <int BM>
+inline void m3_load_a_tile_bm(device const half *x_h,
+                              threadgroup half *A_tg,
+                              int m0, int m_len, int k, uint K, uint tid) {
+    uint r_base = tid >> 2;  // 0..31
+    uint chunk  = tid & 3u;  // 0..3 (16 elems = 4 x half4)
+    uint col_off = uint(k) + chunk * 16u;
+    constexpr uint PASSES = (BM <= 32) ? 1u : 2u;
+    #pragma clang loop unroll(full)
+    for (uint pass = 0; pass < PASSES; ++pass) {
+        uint r_local = r_base + pass * 32u;
+        if (r_local < uint(BM)) {
+            threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(A_tg + r_local * 64u + chunk * 16u);
+            if (int(r_local) < m_len) {
+                device const half4 *src4 = reinterpret_cast<device const half4 *>(
+                    x_h + ulong(m0 + int(r_local)) * K + col_off);
+                dst4[0] = src4[0]; dst4[1] = src4[1]; dst4[2] = src4[2]; dst4[3] = src4[3];
+            } else {
+                dst4[0] = half4(0.0h); dst4[1] = half4(0.0h); dst4[2] = half4(0.0h); dst4[3] = half4(0.0h);
+            }
+        }
+    }
+}
+
+template <int BM>
+inline void m3_mma_bm_64(threadgroup const half *A_tg,
+                         threadgroup const half *W_tg,
+                         thread simdgroup_float8x8 (&acc)[BM / 16][4],
+                         uint sg) {
+    constexpr uint IM = uint(BM) / 16u;
+    uint sg_m = (sg >> 1) * (uint(BM) / 2u);
+    uint sg_n = (sg & 1u) * 32u;
+    for (uint kk = 0; kk < 64u; kk += 8u) {
+        simdgroup_half8x8 a[IM], b[4];
+        #pragma clang loop unroll(full)
+        for (uint im = 0; im < IM; ++im) {
+            simdgroup_load(a[im], A_tg + (sg_m + im * 8u) * 64u + kk, 64u);
+        }
+        #pragma clang loop unroll(full)
+        for (uint in = 0; in < 4u; ++in) {
+            simdgroup_load(b[in], W_tg + (sg_n + in * 8u) * 64u + kk, 64u, ulong2(0, 0), true);
+        }
+        #pragma clang loop unroll(full)
+        for (uint im = 0; im < IM; ++im) {
+            #pragma clang loop unroll(full)
+            for (uint in = 0; in < 4u; ++in) {
+                simdgroup_multiply_accumulate(acc[im][in], a[im], b[in], acc[im][in]);
+            }
+        }
+    }
+}
+
+kernel void m5_prefill_bf16_nax(device half *x_h [[buffer(0)]],
+                                device const ushort *w_bf16 [[buffer(1)]],
+                                device float *y [[buffer(2)]],
+                                constant PrefillGemmParams &p [[buffer(3)]],
+                                uint2 tgid [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    threadgroup half *A_tg = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *W_tg = reinterpret_cast<threadgroup half *>(smem + 2048);
+
+    int n0 = int(tgid.x) * 64;
+    int n_rem = min(64, int(p.rows) - n0);
+    int m0 = int(tgid.y) * 64;
+    int m_len = min(64, int(p.m) - m0);
+    if (n_rem <= 0 || m_len <= 0) return;
+
+    simdgroup_float8x8 acc[4][4];
+    m3_zero_acc(acc);
+    int K = int(p.cols);
+    for (int k = 0; k < K; k += 64) {
+        m3_load_a_tile(x_h, A_tg, m0, m_len, k, p.cols, tid);
+        prefill_load_bf16_tile(w_bf16, W_tg, n0, k, p.rows, p.cols, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        m3_mma_64x64(A_tg, W_tg, acc, sg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    m3_store_f32_64x64(acc, reinterpret_cast<threadgroup float *>(smem), y, m0, m_len, n0, n_rem, p.rows, sg, tid);
+}
+
+kernel void m5_prefill_q8_nax_act(device half *x_h [[buffer(0)]],
+                                  device const uchar *w_u8 [[buffer(1)]],
+                                  device const ushort *scales [[buffer(2)]],
+                                  device const ushort *biases [[buffer(3)]],
+                                  device half *y_h [[buffer(4)]],
+                                  constant M5PrefillActParams &p [[buffer(5)]],
+                                  uint2 tgid [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    threadgroup half *A_tg = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *W_tg = reinterpret_cast<threadgroup half *>(smem + 2048);
+    threadgroup float *tg_c = reinterpret_cast<threadgroup float *>(smem);
+
+    int n0 = int(tgid.x) * 64;
+    int n_rem = min(64, int(p.rows) - n0);
+    int m0 = int(tgid.y) * 64;
+    int m_len = min(64, int(p.m) - m0);
+    if (n_rem <= 0 || m_len <= 0) return;
+
+    simdgroup_float8x8 acc[4][4];
+    m3_zero_acc(acc);
+    int K = int(p.cols);
+    for (int k = 0; k < K; k += 64) {
+        m3_load_a_tile(x_h, A_tg, m0, m_len, k, p.cols, tid);
+        prefill_load_q8_tile(w_u8, scales, biases, W_tg, n0, k, p.rows, p.cols, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        m3_mma_64x64(A_tg, W_tg, acc, sg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint sg_m = (sg >> 1) * 32u;
+    uint sg_n = (sg & 1u) * 32u;
+    #pragma clang loop unroll(full)
+    for (uint im = 0; im < 4u; ++im) {
+        #pragma clang loop unroll(full)
+        for (uint in = 0; in < 4u; ++in) {
+            simdgroup_store(acc[im][in], tg_c + (sg_m + im * 8u) * 64u + (sg_n + in * 8u), 64u);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device half4 *y_h4 = reinterpret_cast<device half4 *>(y_h);
+    uint r4 = p.rows >> 2;
+    uint n0_4 = uint(n0) >> 2;
+    uint n_rem4 = uint(n_rem) >> 2;
+    for (uint idx = tid; idx < uint(m_len) * 16u; idx += 128u) {
+        uint r = idx >> 4;
+        uint c4 = idx & 15u;
+        if (c4 < n_rem4) {
+            float4 v = reinterpret_cast<threadgroup const float4 *>(tg_c)[r * 16u + c4];
+            float4 av = float4(m5_clamp_sq_relu(v.x, p.clamp_scale), m5_clamp_sq_relu(v.y, p.clamp_scale),
+                               m5_clamp_sq_relu(v.z, p.clamp_scale), m5_clamp_sq_relu(v.w, p.clamp_scale));
+            y_h4[ulong(m0 + int(r)) * r4 + n0_4 + c4] = half4(clamp(av, -65504.0f, 65504.0f));
+        }
+    }
+}
+
+template <int BM>
+inline void m3_m5_prefill_moe_w1_impl(device half *x_h,
+                                      device const M5ExpertPlane *table,
+                                      device const PrefillMoeTile *tiles,
+                                      device half *h_out,
+                                      constant M5PrefillMoeParams &p,
+                                      threadgroup uint *smem,
+                                      uint2 tgid,
+                                      uint tid,
+                                      uint sg) {
+    constexpr uint IM = uint(BM) / 16u;
+    threadgroup half *A_tg = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *W_tg = reinterpret_cast<threadgroup half *>(smem + 2048);
+    threadgroup float *tg_c = reinterpret_cast<threadgroup float *>(smem);
+
+    if (tgid.y >= p.num_tiles) return;
+    PrefillMoeTile tile = tiles[tgid.y];
+    int n0 = int(tgid.x) * 64;
+    int n_rem = min(64, int(p.inter) - n0);
+    int m0 = int(tile.slot_start);
+    int m_len = int(tile.len);
+    if (n_rem <= 0 || m_len <= 0) return;
+
+    device const uint *w1 = table[tile.expert_id].w1;
+    ulong w_words = ulong(p.inter) * ((p.latent >> 5) * 3u);
+    ulong p_count = ulong(p.inter) * (p.latent >> 6);
+    device const ushort *sc = reinterpret_cast<device const ushort *>(w1 + w_words);
+    device const ushort *bi = sc + p_count;
+
+    simdgroup_float8x8 acc[BM / 16][4];
+    #pragma clang loop unroll(full)
+    for (uint im = 0; im < IM; ++im) {
+        #pragma clang loop unroll(full)
+        for (uint in = 0; in < 4u; ++in) {
+            acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    int K = int(p.latent);
+    for (int k = 0; k < K; k += 64) {
+        m3_load_a_tile_bm<BM>(x_h, A_tg, m0, m_len, k, p.latent, tid);
+        prefill_load_u3_tile(w1, sc, bi, W_tg, n0, k, p.inter, p.latent, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        m3_mma_bm_64<BM>(A_tg, W_tg, acc, sg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint sg_m = (sg >> 1) * (uint(BM) / 2u);
+    uint sg_n = (sg & 1u) * 32u;
+    #pragma clang loop unroll(full)
+    for (uint im = 0; im < IM; ++im) {
+        #pragma clang loop unroll(full)
+        for (uint in = 0; in < 4u; ++in) {
+            simdgroup_store(acc[im][in], tg_c + (sg_m + im * 8u) * 64u + (sg_n + in * 8u), 64u);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device half4 *h_out4 = reinterpret_cast<device half4 *>(h_out);
+    uint h4 = p.inter >> 2;
+    uint n0_4 = uint(n0) >> 2;
+    uint n_rem4 = uint(n_rem) >> 2;
+    for (uint idx = tid; idx < uint(m_len) * 16u; idx += 128u) {
+        uint r = idx >> 4;
+        uint c4 = idx & 15u;
+        if (c4 < n_rem4) {
+            float4 v = reinterpret_cast<threadgroup const float4 *>(tg_c)[r * 16u + c4];
+            float4 av = float4(m5_clamp_sq_relu(v.x, p.clamp_scale), m5_clamp_sq_relu(v.y, p.clamp_scale),
+                               m5_clamp_sq_relu(v.z, p.clamp_scale), m5_clamp_sq_relu(v.w, p.clamp_scale));
+            h_out4[ulong(m0 + int(r)) * h4 + n0_4 + c4] = half4(clamp(av, -65504.0f, 65504.0f));
+        }
+    }
+}
+
+kernel void m5_prefill_moe_w1_nax_m16(device half *x_h [[buffer(0)]],
+                                      device const M5ExpertPlane *table [[buffer(1)]],
+                                      device const PrefillMoeTile *tiles [[buffer(2)]],
+                                      device half *h_out [[buffer(3)]],
+                                      constant M5PrefillMoeParams &p [[buffer(4)]],
+                                      uint2 tgid [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m3_m5_prefill_moe_w1_impl<16>(x_h, table, tiles, h_out, p, smem, tgid, tid, sg);
+}
+
+kernel void m5_prefill_moe_w1_nax_m32(device half *x_h [[buffer(0)]],
+                                      device const M5ExpertPlane *table [[buffer(1)]],
+                                      device const PrefillMoeTile *tiles [[buffer(2)]],
+                                      device half *h_out [[buffer(3)]],
+                                      constant M5PrefillMoeParams &p [[buffer(4)]],
+                                      uint2 tgid [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m3_m5_prefill_moe_w1_impl<32>(x_h, table, tiles, h_out, p, smem, tgid, tid, sg);
+}
+
+kernel void m5_prefill_moe_w1_nax(device half *x_h [[buffer(0)]],
+                                  device const M5ExpertPlane *table [[buffer(1)]],
+                                  device const PrefillMoeTile *tiles [[buffer(2)]],
+                                  device half *h_out [[buffer(3)]],
+                                  constant M5PrefillMoeParams &p [[buffer(4)]],
+                                  uint2 tgid [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m3_m5_prefill_moe_w1_impl<64>(x_h, table, tiles, h_out, p, smem, tgid, tid, sg);
+}
+
+template <int BM>
+inline void m3_m5_prefill_moe_w2_impl(device half *h_in,
+                                      device const M5ExpertPlane *table,
+                                      device const PrefillMoeTile *tiles,
+                                      device float *out,
+                                      constant M5PrefillMoeParams &p,
+                                      threadgroup uint *smem,
+                                      uint2 tgid,
+                                      uint tid,
+                                      uint sg) {
+    constexpr uint IM = uint(BM) / 16u;
+    threadgroup half *A_tg = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *W_tg = reinterpret_cast<threadgroup half *>(smem + 2048);
+    threadgroup float *tg_c = reinterpret_cast<threadgroup float *>(smem);
+
+    if (tgid.y >= p.num_tiles) return;
+    PrefillMoeTile tile = tiles[tgid.y];
+    int n0 = int(tgid.x) * 64;
+    int n_rem = min(64, int(p.latent) - n0);
+    int m0 = int(tile.slot_start);
+    int m_len = int(tile.len);
+    if (n_rem <= 0 || m_len <= 0) return;
+
+    device const uint *w2 = table[tile.expert_id].w2;
+    ulong w_words = ulong(p.latent) * ((p.inter >> 5) * 3u);
+    ulong p_count = ulong(p.latent) * (p.inter >> 6);
+    device const ushort *sc = reinterpret_cast<device const ushort *>(w2 + w_words);
+    device const ushort *bi = sc + p_count;
+
+    simdgroup_float8x8 acc[BM / 16][4];
+    #pragma clang loop unroll(full)
+    for (uint im = 0; im < IM; ++im) {
+        #pragma clang loop unroll(full)
+        for (uint in = 0; in < 4u; ++in) {
+            acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    int K = int(p.inter);
+    for (int k = 0; k < K; k += 64) {
+        m3_load_a_tile_bm<BM>(h_in, A_tg, m0, m_len, k, p.inter, tid);
+        prefill_load_u3_tile(w2, sc, bi, W_tg, n0, k, p.latent, p.inter, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        m3_mma_bm_64<BM>(A_tg, W_tg, acc, sg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint sg_m = (sg >> 1) * (uint(BM) / 2u);
+    uint sg_n = (sg & 1u) * 32u;
+    #pragma clang loop unroll(full)
+    for (uint im = 0; im < IM; ++im) {
+        #pragma clang loop unroll(full)
+        for (uint in = 0; in < 4u; ++in) {
+            simdgroup_store(acc[im][in], tg_c + (sg_m + im * 8u) * 64u + (sg_n + in * 8u), 64u);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total = uint(m_len) * 64u;
+    for (uint idx = tid; idx < total; idx += 128u) {
+        uint r = idx >> 6;
+        uint c = idx & 63u;
+        if (int(c) < n_rem) {
+            out[ulong(m0 + int(r)) * p.latent + uint(n0) + c] = tg_c[idx];
+        }
+    }
+}
+
+kernel void m5_prefill_moe_w2_nax_m16(device half *h_in [[buffer(0)]],
+                                      device const M5ExpertPlane *table [[buffer(1)]],
+                                      device const PrefillMoeTile *tiles [[buffer(2)]],
+                                      device float *out [[buffer(3)]],
+                                      constant M5PrefillMoeParams &p [[buffer(4)]],
+                                      uint2 tgid [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m3_m5_prefill_moe_w2_impl<16>(h_in, table, tiles, out, p, smem, tgid, tid, sg);
+}
+
+kernel void m5_prefill_moe_w2_nax_m32(device half *h_in [[buffer(0)]],
+                                      device const M5ExpertPlane *table [[buffer(1)]],
+                                      device const PrefillMoeTile *tiles [[buffer(2)]],
+                                      device float *out [[buffer(3)]],
+                                      constant M5PrefillMoeParams &p [[buffer(4)]],
+                                      uint2 tgid [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m3_m5_prefill_moe_w2_impl<32>(h_in, table, tiles, out, p, smem, tgid, tid, sg);
+}
+
+kernel void m5_prefill_moe_w2_nax(device half *h_in [[buffer(0)]],
+                                  device const M5ExpertPlane *table [[buffer(1)]],
+                                  device const PrefillMoeTile *tiles [[buffer(2)]],
+                                  device float *out [[buffer(3)]],
+                                  constant M5PrefillMoeParams &p [[buffer(4)]],
+                                  uint2 tgid [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint smem[4096];
+    m3_m5_prefill_moe_w2_impl<64>(h_in, table, tiles, out, p, smem, tgid, tid, sg);
+}
+
+inline void m3_m5_rescale_chunk(thread simdgroup_float8x8 (&o)[4],
+                                threadgroup float *tg_s,
+                                threadgroup const float *tg_alpha,
+                                uint sg, uint tid) {
+    uint sg_m = (sg >> 1) * 8u;
+    uint sg_n = (sg & 1u) * 32u;
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+        simdgroup_store(o[j], tg_s + sg_m * 64u + sg_n + j * 8u, 64u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float4 *tg_s4 = reinterpret_cast<threadgroup float4 *>(tg_s);
+    for (uint idx = tid; idx < 16u * 16u; idx += 128u) {
+        tg_s4[idx] *= tg_alpha[idx >> 4];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+        simdgroup_load(o[j], tg_s + sg_m * 64u + sg_n + j * 8u, 64u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline void m3_m5_pv_chunk(thread simdgroup_float8x8 (&o)[4],
+                           threadgroup const half *tg_p,
+                           threadgroup const half *tg_kv,
+                           uint sg) {
+    uint sg_m = (sg >> 1) * 8u;
+    uint sg_n = (sg & 1u) * 32u;
+    for (uint kk = 0; kk < 64u; kk += 8u) {
+        simdgroup_half8x8 pm;
+        simdgroup_load(pm, tg_p + sg_m * 64u + kk, 64u);
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 4u; ++j) {
+            simdgroup_half8x8 vm;
+            simdgroup_load(vm, tg_kv + kk * 64u + sg_n + j * 8u, 64u);
+            simdgroup_multiply_accumulate(o[j], pm, vm, o[j]);
+        }
+    }
+}
+
+inline void m3_m5_store_chunk(thread const simdgroup_float8x8 (&o)[4],
+                              threadgroup float *tg_s,
+                              uint sg) {
+    uint sg_m = (sg >> 1) * 8u;
+    uint sg_n = (sg & 1u) * 32u;
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+        simdgroup_store(o[j], tg_s + sg_m * 64u + sg_n + j * 8u, 64u);
+    }
+}
+
+kernel void m5_prefill_mqa_sparse_nax(constant M5MqaShape &s [[buffer(0)]],
+                                      device const float *qkv [[buffer(1)]],
+                                      device const half *kv_h [[buffer(2)]],
+                                      device const uint *indices [[buffer(3)]],
+                                      device float *output [[buffer(4)]],
+                                      device atomic_uint *invalid [[buffer(5)]],
+                                      uint t [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (t >= s.span) return;
+    constexpr int BM = 16, BK = 64;
+    threadgroup half tg_q[BM * 256];      // 8 KB
+    threadgroup half tg_kv[BK * 64];      // 8 KB
+    threadgroup float tg_s[BM * BK];      // 4 KB
+    threadgroup half tg_p[BM * BK];       // 2 KB
+    threadgroup uint tg_idx[BK];
+    threadgroup float tg_m[BM];
+    threadgroup float tg_l[BM];
+    threadgroup float tg_alpha[BM];
+
+    uint tok = s.first + t;
+    uint seq_len = s.base_pos + t + 1u;
+    bool indexed = (s.use_indices != 0u) && (seq_len > s.topk);
+    uint attend_len = indexed ? s.topk : seq_len;
+    float inv_sqrt_d = rsqrt(256.0f);
+
+    device const float4 *q4_src = reinterpret_cast<device const float4 *>(qkv + ulong(tok) * s.qkv_stride);
+    threadgroup half4 *qh4_dst = reinterpret_cast<threadgroup half4 *>(tg_q);
+    for (uint i = tid; i < 1024u; i += 128u) {
+        qh4_dst[i] = half4(q4_src[i]);
+    }
+    if (tid < uint(BM)) {
+        tg_m[tid] = -INFINITY;
+        tg_l[tid] = 0.0f;
+        tg_alpha[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 o0[4], o1[4], o2[4], o3[4];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+        o0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        o1[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        o2[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        o3[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    device const half4 *kv_h4 = reinterpret_cast<device const half4 *>(kv_h);
+    threadgroup half4 *tg_kv4 = reinterpret_cast<threadgroup half4 *>(tg_kv);
+    uint r_base = tid >> 2;
+    uint chunk  = tid & 3u;
+    uint sg_m = (sg >> 1) * 8u;
+    uint sg_n = (sg & 1u) * 32u;
+
+    for (uint k0 = 0; k0 < attend_len; k0 += uint(BK)) {
+        uint k_len = min(uint(BK), attend_len - k0);
+        if (tid < uint(BK)) {
+            uint j = min(tid, k_len - 1u);
+            tg_idx[tid] = indexed ? indices[ulong(t) * s.topk + k0 + j] : (k0 + j);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 s_acc[4];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 4u; ++j) s_acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (int dc = 0; dc < 4; ++dc) {
+            uint d4 = uint(dc) * 16u + chunk * 4u;
+            #pragma clang loop unroll(full)
+            for (uint pass = 0; pass < 2u; ++pass) {
+                uint r = r_base + pass * 32u;
+                ulong pos = tg_idx[r];
+                device const half4 *src = kv_h4 + pos * 128u + d4;
+                threadgroup half4 *dst = tg_kv4 + r * 16u + chunk * 4u;
+                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0; kk < 64u; kk += 8u) {
+                simdgroup_half8x8 qm;
+                simdgroup_load(qm, tg_q + sg_m * 256u + uint(dc) * 64u + kk, 256u);
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4u; ++j) {
+                    simdgroup_half8x8 km;
+                    simdgroup_load(km, tg_kv + (sg_n + j * 8u) * 64u + kk, 64u, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s_acc[j], qm, km, s_acc[j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 4u; ++j) {
+            simdgroup_store(s_acc[j], tg_s + sg_m * 64u + sg_n + j * 8u, 64u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint r = sg; r < uint(BM); r += 4u) {
+            bool va = (lane < k_len);
+            bool vb = (lane + 32u < k_len);
+            float sa = va ? (tg_s[r * 64u + lane] * inv_sqrt_d) : -INFINITY;
+            float sb = vb ? (tg_s[r * 64u + lane + 32u] * inv_sqrt_d) : -INFINITY;
+            float m_tile = simd_max(max(sa, sb));
+            float m_old = tg_m[r];
+            float m_new = max(m_old, m_tile);
+            float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
+            float pa = (va && isfinite(m_new)) ? exp(sa - m_new) : 0.0f;
+            float pb = (vb && isfinite(m_new)) ? exp(sb - m_new) : 0.0f;
+            float l_tile = simd_sum(pa + pb);
+            tg_p[r * 64u + lane] = half(pa);
+            tg_p[r * 64u + lane + 32u] = half(pb);
+            if (lane == 0) {
+                tg_m[r] = m_new;
+                tg_alpha[r] = alpha;
+                tg_l[r] = tg_l[r] * alpha + l_tile;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (k0 > 0u) {
+            m3_m5_rescale_chunk(o0, tg_s, tg_alpha, sg, tid);
+            m3_m5_rescale_chunk(o1, tg_s, tg_alpha, sg, tid);
+            m3_m5_rescale_chunk(o2, tg_s, tg_alpha, sg, tid);
+            m3_m5_rescale_chunk(o3, tg_s, tg_alpha, sg, tid);
+        }
+        for (int dc = 0; dc < 4; ++dc) {
+            uint d4 = 64u + uint(dc) * 16u + chunk * 4u;
+            #pragma clang loop unroll(full)
+            for (uint pass = 0; pass < 2u; ++pass) {
+                uint r = r_base + pass * 32u;
+                ulong pos = tg_idx[r];
+                device const half4 *src = kv_h4 + pos * 128u + d4;
+                threadgroup half4 *dst = tg_kv4 + r * 16u + chunk * 4u;
+                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (dc == 0) m3_m5_pv_chunk(o0, tg_p, tg_kv, sg);
+            else if (dc == 1) m3_m5_pv_chunk(o1, tg_p, tg_kv, sg);
+            else if (dc == 2) m3_m5_pv_chunk(o2, tg_p, tg_kv, sg);
+            else m3_m5_pv_chunk(o3, tg_p, tg_kv, sg);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    device float4 *out4 = reinterpret_cast<device float4 *>(output + ulong(tok) * (16u * 256u));
+    for (int dc = 0; dc < 4; ++dc) {
+        if (dc == 0) m3_m5_store_chunk(o0, tg_s, sg);
+        else if (dc == 1) m3_m5_store_chunk(o1, tg_s, sg);
+        else if (dc == 2) m3_m5_store_chunk(o2, tg_s, sg);
+        else m3_m5_store_chunk(o3, tg_s, sg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint d4 = uint(dc) * 16u;
+        for (uint idx = tid; idx < 256u; idx += 128u) {
+            uint h = idx >> 4;
+            uint c4 = idx & 15u;
+            float denom = tg_l[h];
+            float inv_l = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+            float4 y = reinterpret_cast<threadgroup const float4 *>(tg_s)[idx] * inv_l;
+            if (!isfinite(y.x) || !isfinite(y.y) || !isfinite(y.z) || !isfinite(y.w)) {
+                atomic_fetch_or_explicit(invalid, 1u << (tok & 31u), memory_order_relaxed);
+            }
+            out4[h * 64u + d4 + c4] = y;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#endif // __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+#endif // __METAL_VERSION__ >= 310
 
 struct M5MtpBridgeShape {
     uint vocab, vocab_tiles, hidden, step_idx, do_embed;

@@ -388,30 +388,33 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
             }
             linear->pipelines[i] = pipeline;
         }
-        // Optional Metal 4.0/4.1 Fast-Math MPP Tensor & NAX pipelines.
+        // Fast-Math prefill & NAX library (Metal 4.1 / 4.0 MPP or Metal 3.2 simdgroup_matrix).
         {
             id<MTLLibrary> naxLib = library;
-#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-            if (linear->has_metal40) {
-                if (@available(macOS 26.0, *)) {
-                    MTLCompileOptions *naxOpts = [MTLCompileOptions new];
-                    if (naxOpts) {
+            MTLCompileOptions *naxOpts = [MTLCompileOptions new];
+            if (naxOpts) {
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
-                        if (linear->has_metal41) {
-                            if (@available(macOS 27.0, *)) naxOpts.languageVersion = MTLLanguageVersion4_1;
-                        } else
+                if (linear->has_metal41) {
+                    if (@available(macOS 27.0, *)) naxOpts.languageVersion = MTLLanguageVersion4_1;
+                } else
 #endif
-                        {
-                            naxOpts.languageVersion = MTLLanguageVersion4_0;
-                        }
-                        naxOpts.mathMode = MTLMathModeFast;
-                        NSError *naxErr = nil;
-                        id<MTLLibrary> fastLib = [device newLibraryWithSource:source options:naxOpts error:&naxErr];
-                        if (fastLib) naxLib = fastLib;
-                    }
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+                if (linear->has_metal40) {
+                    if (@available(macOS 26.0, *)) naxOpts.languageVersion = MTLLanguageVersion4_0;
+                } else
+#endif
+                {
+                    naxOpts.languageVersion = MTLLanguageVersion3_2;
                 }
-            }
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 150000
+                naxOpts.mathMode = MTLMathModeFast;
+#else
+                naxOpts.fastMathEnabled = YES;
 #endif
+                NSError *naxErr = nil;
+                id<MTLLibrary> fastLib = [device newLibraryWithSource:source options:naxOpts error:&naxErr];
+                if (fastLib) naxLib = fastLib;
+            }
             id<MTLFunction> fn;
             linear->nax_library = naxLib;
             if ((fn = [naxLib newFunctionWithName:@"u4_nax_inline_128"]))
