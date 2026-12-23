@@ -22,6 +22,7 @@ typedef struct {
     id<MTLComputePipelineState> prefill_delta_update;
     id<MTLComputePipelineState> prefill_delta_gate;
     id<MTLComputePipelineState> prefill_gqa_prepare;
+    id<MTLComputePipelineState> prefill_gqa_prepare_mrope;
     id<MTLComputePipelineState> prefill_gqa_flash_nax;
     id<MTLComputePipelineState> q2_quads[4];
     id<MTLComputePipelineState> q2_swiglu[4];
@@ -57,6 +58,7 @@ typedef struct {
     id<MTLBuffer> winners;     // vocab_tiles * 8 (shared)
     id<MTLBuffer> stop_zero;   // 256 (shared, always 0)
     id<MTLBuffer> invalid_buf; // 256 (shared)
+    id<MTLBuffer> mrope_buf;   // M * 3 * 4 (shared, lazy)
     size_t vocab_cap;
 }
 @end
@@ -65,7 +67,7 @@ typedef struct {
     id<MTLBuffer> all[] = {
         x_stage, x_buf, h_buf, h_rot, x_h, qkv, k_buf, v_buf, z_or_out, z_rot,
         a_buf, b_buf, mlp_g, mlp_u, attn_out, gqa_q_h,
-        logits, winners, stop_zero, invalid_buf
+        logits, winners, stop_zero, invalid_buf, mrope_buf
     };
     for (size_t i = 0; i < sizeof(all) / sizeof(*all); ++i) {
         if (all[i]) mtl4_untrack_buffer(all[i]);
@@ -137,6 +139,10 @@ typedef struct {
     void *final_norm_buf;
     uint32_t final_norm_off;
     uint32_t do_greedy;
+    int32_t rope_delta;
+    const uint32_t *mrope_pos;
+    uint64_t mrope_axis_lo;
+    uint64_t mrope_axis_hi;
     Projection lm_head;
 } Q35RunConfig;
 
@@ -159,7 +165,7 @@ static EmlxQ35State *q35_ensure_pipelines(EmlxLinear *linear, char *error, size_
         @"q35_hadamard_512_h", @"q35_hadamard_1024_h", @"q35_hadamard_2048_h",
         @"prefill_f32_to_half_bulk", @"m5_greedy_tiles",
         @"prefill_delta_conv", @"prefill_delta_prepare", @"prefill_delta_update",
-        @"prefill_delta_gate", @"prefill_gqa_prepare"
+        @"prefill_delta_gate", @"prefill_gqa_prepare", @"prefill_gqa_prepare_mrope"
     };
     id<MTLComputePipelineState> __strong *plainDst[] = {
         &st->p.add_rms_norm,
@@ -169,7 +175,7 @@ static EmlxQ35State *q35_ensure_pipelines(EmlxLinear *linear, char *error, size_
         &st->p.hadamard_512_h, &st->p.hadamard_1024_h, &st->p.hadamard_2048_h,
         &st->p.f32_to_half, &st->p.greedy_tiles,
         &st->p.prefill_delta_conv, &st->p.prefill_delta_prepare, &st->p.prefill_delta_update,
-        &st->p.prefill_delta_gate, &st->p.prefill_gqa_prepare
+        &st->p.prefill_delta_gate, &st->p.prefill_gqa_prepare, &st->p.prefill_gqa_prepare_mrope
     };
     for (size_t i = 0; i < sizeof(plainNames) / sizeof(*plainNames); ++i) {
         id<MTLFunction> fn = [lib newFunctionWithName:plainNames[i]];
@@ -573,6 +579,21 @@ bool emlx_qwen35_forward(void *handle,
 
         memcpy(a->x_stage.contents, x_in, x_bytes);
         *(uint32_t *)a->invalid_buf.contents = 0u;
+        bool has_mrope = (cfg->mrope_pos != NULL);
+        MropeParams mp = {cfg->mrope_axis_lo, cfg->mrope_axis_hi};
+        if (has_mrope) {
+            size_t mbytes = count * 3u * sizeof(uint32_t);
+            if (!a->mrope_buf || a->mrope_buf.length < mbytes) {
+                if (a->mrope_buf) mtl4_untrack_buffer(a->mrope_buf);
+                a->mrope_buf = [linear->queue.device newBufferWithLength:MAX(mbytes, (size_t)256u)
+                                                                options:MTLResourceStorageModeShared];
+                if (!a->mrope_buf) {
+                    report(error, capacity, @"Out of GPU memory allocating Qwen3.5 MRoPE buffer");
+                    return false;
+                }
+            }
+            memcpy(a->mrope_buf.contents, cfg->mrope_pos, mbytes);
+        }
 
         id<MTLBuffer> memories[128] = {nil};
         bool use_mtl4 = false;
@@ -609,11 +630,11 @@ bool emlx_qwen35_forward(void *handle,
                     AttentionShape as = layers[l].is_linear
                         ? (AttentionShape){cfg->linear_nk, cfg->linear_nv, cfg->linear_dk, cfg->linear_dv,
                                            cfg->conv_kernel, cfg->linear_sigmoid_gate, 0u, 0u,
-                                           cfg->eps, 1.0f, 0.0f}
+                                           cfg->eps, 1.0f, 0.0f, 0}
                         : (AttentionShape){cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
                                            0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
                                            (uint32_t)(cfg->base_pos + count - 1u),
-                                           cfg->eps, cfg->rope_theta, cfg->norm_offset};
+                                           cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
                     memories[l] = attention_memory_mtl4(linear, m4, enc4, &did_blit, old, as);
                     if (!memories[l]) {
                         [enc4 endEncoding];
@@ -642,11 +663,11 @@ bool emlx_qwen35_forward(void *handle,
                 AttentionShape as = layers[l].is_linear
                     ? (AttentionShape){cfg->linear_nk, cfg->linear_nv, cfg->linear_dk, cfg->linear_dv,
                                        cfg->conv_kernel, cfg->linear_sigmoid_gate, 0u, 0u,
-                                       cfg->eps, 1.0f, 0.0f}
+                                       cfg->eps, 1.0f, 0.0f, 0}
                     : (AttentionShape){cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
                                        0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
                                        (uint32_t)(cfg->base_pos + count - 1u),
-                                       cfg->eps, cfg->rope_theta, cfg->norm_offset};
+                                       cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
                 memories[l] = attention_memory_batched(linear, command, &blit, old, as);
                 if (!memories[l]) {
                     if (blit) [blit endEncoding];
@@ -714,7 +735,7 @@ bool emlx_qwen35_forward(void *handle,
                 // 2b. GatedDeltaNet recurrence (single-token fused delta_all_head_1, or 1,536-SIMD prefill!)
                 AttentionShape as = {cfg->linear_nk, cfg->linear_nv, cfg->linear_dk, cfg->linear_dv,
                                      cfg->conv_kernel, cfg->linear_sigmoid_gate, 0u, 0u,
-                                     cfg->eps, 1.0f, 0.0f};
+                                     cfg->eps, 1.0f, 0.0f, 0};
                 if (count == 1 && cfg->conv_kernel == 4 && cfg->linear_dk == 128 && cfg->linear_dv == 128 &&
                     linear->pipelines[DeltaAllHead1].maxTotalThreadsPerThreadgroup >= 512) {
                     uint32_t qk_next = cur_qk ^ 1u;
@@ -833,9 +854,9 @@ bool emlx_qwen35_forward(void *handle,
                     size_t padded_rows = ((count + 63u) / 64u) * 64u;
                     PrefillGqaParams gp = {
                         cfg->nk, cfg->nq, cfg->head_dim, (uint32_t)count, cfg->base_pos,
-                        2u, cfg->rotary, q_grp, cfg->eps, cfg->rope_theta, cfg->norm_offset
+                        2u, cfg->rotary, q_grp, cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta
                     };
-                    [encoder setComputePipelineState:p->prefill_gqa_prepare];
+                    [encoder setComputePipelineState:has_mrope ? p->prefill_gqa_prepare_mrope : p->prefill_gqa_prepare];
                     [encoder setBytes:&gp length:sizeof(gp) atIndex:0];
                     [encoder setBuffer:memories[l] offset:0 atIndex:1];
                     [encoder setBuffer:auxBuf offset:L->attn_weights_off * sizeof(float) atIndex:2];
@@ -845,6 +866,10 @@ bool emlx_qwen35_forward(void *handle,
                     [encoder setBuffer:a->invalid_buf offset:0 atIndex:6];
                     [encoder setBuffer:memories[l] offset:0 atIndex:7];
                     [encoder setBuffer:a->gqa_q_h offset:0 atIndex:8];
+                    if (has_mrope) {
+                        [encoder setBuffer:a->mrope_buf offset:0 atIndex:9];
+                        [encoder setBytes:&mp length:sizeof(mp) atIndex:10];
+                    }
                     [encoder dispatchThreadgroups:MTLSizeMake((size_t)cfg->nq + cfg->nk, padded_rows, 1)
                             threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
                     q35_barrier2(encoder, memories[l], a->gqa_q_h);
@@ -864,9 +889,9 @@ bool emlx_qwen35_forward(void *handle,
                         AttentionShape as = {cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
                                              0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
                                              (uint32_t)(cfg->base_pos + t0),
-                                             cfg->eps, cfg->rope_theta, cfg->norm_offset};
+                                             cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
                         Q35AttnWindow win = {(uint32_t)span, 0u, 0u, 0u, 0u, 0u};
-                        [encoder setComputePipelineState:linear->pipelines[GqaPrepare]];
+                        [encoder setComputePipelineState:linear->pipelines[has_mrope ? GqaPrepareMrope : GqaPrepare]];
                         [encoder setBytes:&as length:sizeof(as) atIndex:0];
                         [encoder setBuffer:memories[l] offset:0 atIndex:1];
                         [encoder setBuffer:auxBuf offset:L->attn_weights_off * sizeof(float) atIndex:2];
@@ -876,6 +901,10 @@ bool emlx_qwen35_forward(void *handle,
                         [encoder setBuffer:a->stop_zero offset:0 atIndex:9];
                         [encoder setBytes:&win length:sizeof(win) atIndex:10];
                         [encoder setBuffer:a->invalid_buf offset:0 atIndex:11];
+                        if (has_mrope) {
+                            [encoder setBuffer:a->mrope_buf offset:t0 * 3u * sizeof(uint32_t) atIndex:12];
+                            [encoder setBytes:&mp length:sizeof(mp) atIndex:13];
+                        }
                         [encoder dispatchThreadgroups:MTLSizeMake((size_t)cfg->nq + cfg->nk, span, 1)
                                 threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
                     }
@@ -884,7 +913,7 @@ bool emlx_qwen35_forward(void *handle,
                     AttentionShape as = {cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
                                          0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
                                          cfg->base_pos,
-                                         cfg->eps, cfg->rope_theta, cfg->norm_offset};
+                                         cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
                     [encoder setComputePipelineState:linear->pipelines[GqaFlash]];
                     [encoder setBytes:&as length:sizeof(as) atIndex:0];
                     [encoder setBuffer:memories[l] offset:0 atIndex:1];

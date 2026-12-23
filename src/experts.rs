@@ -87,6 +87,7 @@ struct Entry {
     key: String,
     expert: usize,
     bytes: usize,
+    slab_id: Option<usize>,
     state: State,
 }
 
@@ -128,7 +129,8 @@ pub(crate) struct ExpertCache {
     slab_bytes: usize,
     slabs: Vec<Arc<Slab>>,
     slab_handles: Vec<*mut c_void>,
-    slab_cursor: usize,
+    slab_cursors: Vec<usize>,
+    slab_live: Vec<usize>,
     free_slices: HashMap<usize, Vec<(usize, usize)>>,
     free_return: FreeSlabSlices,
     has_unslabbed: bool,
@@ -185,45 +187,139 @@ impl ExpertCache {
             queues: [Queue::default(), Queue::default()], budget, reserved: 0,
             file_count, sender: Some(sender), workers, shared,
             counters: ExpertStats::default(), resume_at_hit: 0,
-            slab_bytes, slabs: Vec::new(), slab_handles: Vec::new(), slab_cursor: 0,
+            slab_bytes, slabs: Vec::new(), slab_handles: Vec::new(),
+            slab_cursors: Vec::new(), slab_live: Vec::new(),
             free_slices: HashMap::new(), free_return: Arc::new(Mutex::new(Vec::new())),
             has_unslabbed: false,
         })
     }
 
-    fn alloc_slab_slice(&mut self, gpu: &Linear, bytes: usize) -> Option<ExpertBuffer> {
-        if self.slab_bytes == 0 || bytes > self.slab_bytes || !bytes.is_multiple_of(256) {
-            return None;
-        }
+    fn drain_returned(&mut self) {
         if let Ok(mut returned) = self.free_return.lock() {
             for (slab_id, off, len) in returned.drain(..) {
                 self.free_slices.entry(len).or_default().push((slab_id, off));
+                if let Some(live) = self.slab_live.get_mut(slab_id) {
+                    *live = live.saturating_sub(1);
+                }
             }
         }
-        if let Some((slab_id, offset)) = self.free_slices.get_mut(&bytes).and_then(Vec::pop) {
-            return Some(ExpertBuffer::from_slab(
-                self.slabs[slab_id].clone(), slab_id, offset, bytes, self.free_return.clone(),
-            ));
+    }
+
+    fn reset_empty_slab(&mut self, sid: usize) {
+        for slices in self.free_slices.values_mut() {
+            slices.retain(|&(s, _)| s != sid);
         }
-        if let Some(slab) = self.slabs.last() {
-            if self.slab_cursor.checked_add(bytes).is_some_and(|end| end <= slab.bytes) {
-                let offset = self.slab_cursor;
-                self.slab_cursor += bytes;
-                let slab_id = self.slabs.len() - 1;
-                return Some(ExpertBuffer::from_slab(
-                    slab.clone(), slab_id, offset, bytes, self.free_return.clone(),
-                ));
+        self.slab_cursors[sid] = 0;
+    }
+
+    fn alloc_slab_slice(&mut self, gpu: &Linear, bytes: usize) -> (Option<ExpertBuffer>, bool) {
+        if self.slab_bytes == 0 || bytes > self.slab_bytes || !bytes.is_multiple_of(256) {
+            return (None, false);
+        }
+        self.drain_returned();
+        if let Some((slab_id, offset)) = self.free_slices.get_mut(&bytes).and_then(Vec::pop) {
+            self.slab_live[slab_id] += 1;
+            return (
+                Some(ExpertBuffer::from_slab(
+                    self.slabs[slab_id].clone(), slab_id, offset, bytes, self.free_return.clone(),
+                )),
+                false,
+            );
+        }
+        for sid in (0..self.slabs.len()).rev() {
+            if self.slab_cursors[sid].checked_add(bytes).is_some_and(|end| end <= self.slabs[sid].bytes) {
+                let offset = self.slab_cursors[sid];
+                self.slab_cursors[sid] += bytes;
+                self.slab_live[sid] += 1;
+                return (
+                    Some(ExpertBuffer::from_slab(
+                        self.slabs[sid].clone(), sid, offset, bytes, self.free_return.clone(),
+                    )),
+                    false,
+                );
+            }
+        }
+        for sid in 0..self.slabs.len() {
+            if self.slab_live[sid] == 0 && bytes <= self.slabs[sid].bytes {
+                self.reset_empty_slab(sid);
+                self.slab_cursors[sid] = bytes;
+                self.slab_live[sid] = 1;
+                return (
+                    Some(ExpertBuffer::from_slab(
+                        self.slabs[sid].clone(), sid, 0, bytes, self.free_return.clone(),
+                    )),
+                    false,
+                );
             }
         }
         if self.slabs.len().saturating_mul(self.slab_bytes) >= self.budget.saturating_add(2 * self.slab_bytes) {
-            return None;
+            return (None, false);
         }
-        let slab = gpu.alloc_slab(self.slab_bytes)?;
+        let Some(slab) = gpu.alloc_slab(self.slab_bytes) else {
+            return (None, true);
+        };
         let slab_id = self.slabs.len();
         self.slab_handles.push(slab.handle_ptr());
         self.slabs.push(slab.clone());
-        self.slab_cursor = bytes;
-        Some(ExpertBuffer::from_slab(slab, slab_id, 0, bytes, self.free_return.clone()))
+        self.slab_cursors.push(bytes);
+        self.slab_live.push(1);
+        (
+            Some(ExpertBuffer::from_slab(slab, slab_id, 0, bytes, self.free_return.clone())),
+            false,
+        )
+    }
+
+    /// Reclaim one full slab belonging to the coldest LRU entries so mixed plane
+    /// sizes (e.g. 3-bit/2-bit routed experts alongside MXFP4 MTP experts) can
+    /// always carve slab slices under a full cache budget without unslabbed fallback.
+    fn reclaim_slab_for(&mut self, avoid_key: &str, bytes: usize) -> Result<Option<ExpertBuffer>, String> {
+        let mut tried = Vec::new();
+        for pass in 0..2 {
+            let mut candidate: Option<usize> = None;
+            'scan: for seg in 0..2 {
+                let mut cur = self.queues[seg].head;
+                while cur != LRU_NONE {
+                    let slot = cur as usize;
+                    cur = self.lru[slot].next;
+                    let Some(entry) = self.entries[slot].as_ref() else { continue };
+                    let Some(sid) = entry.slab_id else { continue };
+                    if bytes > self.slabs[sid].bytes || tried.contains(&sid) {
+                        continue;
+                    }
+                    if pass == 0 {
+                        let has_avoid = self.entries.iter().any(|e| {
+                            e.as_ref().is_some_and(|e| e.slab_id == Some(sid) && e.key == avoid_key)
+                        });
+                        if has_avoid {
+                            continue;
+                        }
+                    }
+                    candidate = Some(sid);
+                    break 'scan;
+                }
+            }
+            let Some(victim_sid) = candidate else { continue };
+            tried.push(victim_sid);
+            let slots: Vec<usize> = self.entries.iter().enumerate()
+                .filter_map(|(s, e)| e.as_ref().is_some_and(|e| e.slab_id == Some(victim_sid)).then_some(s))
+                .collect();
+            for s in slots {
+                let res = self.resolve(s);
+                let _old = self.remove(s);
+                self.counters.evictions += 1;
+                res?;
+            }
+            self.drain_returned();
+            if self.slab_live[victim_sid] == 0 {
+                self.reset_empty_slab(victim_sid);
+                self.slab_cursors[victim_sid] = bytes;
+                self.slab_live[victim_sid] = 1;
+                return Ok(Some(ExpertBuffer::from_slab(
+                    self.slabs[victim_sid].clone(), victim_sid, 0, bytes, self.free_return.clone(),
+                )));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn preflight_slab(&mut self, gpu: &Linear) -> Result<(), String> {
@@ -239,7 +335,8 @@ impl ExpertCache {
         if let Some(slab) = gpu.alloc_slab(self.slab_bytes) {
             self.slab_handles.push(slab.handle_ptr());
             self.slabs.push(slab);
-            self.slab_cursor = 0;
+            self.slab_cursors.push(0);
+            self.slab_live.push(0);
             return Ok(());
         }
         if self.slab_bytes > (64 << 20) {
@@ -247,7 +344,8 @@ impl ExpertCache {
                 self.slab_bytes = 64 << 20;
                 self.slab_handles.push(slab.handle_ptr());
                 self.slabs.push(slab);
-                self.slab_cursor = 0;
+                self.slab_cursors.push(0);
+                self.slab_live.push(0);
                 return Ok(());
             }
         }
@@ -361,13 +459,22 @@ impl ExpertCache {
             self.resume_at_hit = self.counters.hits.saturating_add(128);
             result?;
         }
-        let mut storage = storage.or_else(|| direct.and_then(|(gpu, _, _, _, _)| {
-            self.alloc_slab_slice(gpu, bytes)
-        }));
-        // If slab allocation failed because GPU wired memory hit an OS cap while
-        // existing slabs are already allocated, clamp our budget to the live slab
-        // pool and evict LRU entries to recycle a slice instead of falling back to
-        // unslabbed buffers (which would permanently disable slabbed MoE execution).
+        let mut os_alloc_failed = false;
+        let mut storage = match storage {
+            Some(buf) => Some(buf),
+            None => match direct {
+                Some((gpu, _, _, _, _)) => {
+                    let (buf, failed) = self.alloc_slab_slice(gpu, bytes);
+                    os_alloc_failed = failed;
+                    buf
+                }
+                None => None,
+            },
+        };
+        // If slab allocation failed because either (a) GPU wired memory hit an OS cap
+        // or (b) all slabs within budget are already partitioned into different plane
+        // sizes (e.g. 3-bit routed experts vs MXFP4 MTP experts), reclaim one coldest
+        // slab cleanly instead of evicting the entire cache or falling back unslabbed.
         if storage.is_none()
             && direct.is_some()
             && self.slab_bytes > 0
@@ -375,25 +482,13 @@ impl ExpertCache {
             && bytes.is_multiple_of(256)
             && !self.slabs.is_empty()
         {
-            let slab_cap = self.slabs.len().saturating_mul(self.slab_bytes);
-            if self.budget > slab_cap {
-                self.budget = slab_cap;
-            }
-            while storage.is_none() && (self.queues[0].head != LRU_NONE || self.queues[1].head != LRU_NONE) {
-                let victim = if self.queues[0].head != LRU_NONE { self.queues[0].head } else { self.queues[1].head } as usize;
-                let result = self.resolve(victim);
-                let old = self.remove(victim);
-                self.counters.evictions += 1;
-                if let Some(Payload::Metal(buffer)) = old.filter(|payload| payload.len() == bytes) {
-                    storage = Some(buffer);
-                }
-                result?;
-                if storage.is_none() {
-                    if let Some((gpu, _, _, _, _)) = direct {
-                        storage = self.alloc_slab_slice(gpu, bytes);
-                    }
+            if os_alloc_failed {
+                let slab_cap = self.slabs.len().saturating_mul(self.slab_bytes);
+                if self.budget > slab_cap {
+                    self.budget = slab_cap;
                 }
             }
+            storage = self.reclaim_slab_for(key, bytes)?;
         }
         let storage = storage.or_else(|| direct.and_then(|(gpu, w, p, _, has_bias)| {
             if !has_bias { return None; }
@@ -401,6 +496,7 @@ impl ExpertCache {
             if !buf.is_slabbed() { self.has_unslabbed = true; }
             Some(buf)
         }));
+        let slab_id = storage.as_ref().and_then(ExpertBuffer::slab_id);
         let lane_bytes = direct.map_or(0, |(_, w, _, lanes, _)| if lanes { w } else { 0 });
         let (result, receiver) = mpsc::channel();
         let slot = self.free.pop().unwrap_or_else(|| {
@@ -409,7 +505,7 @@ impl ExpertCache {
             self.entries.len() - 1
         });
         self.entries[slot] = Some(Entry {
-            key: key.to_owned(), expert, bytes, state: State::Pending(receiver),
+            key: key.to_owned(), expert, bytes, slab_id, state: State::Pending(receiver),
         });
         self.lru[slot] = LruNode { bytes, prev: LRU_NONE, next: LRU_NONE, segment: 0, delivered: false };
         self.index.entry(key.to_owned()).or_default().insert(expert, slot);
@@ -1155,5 +1251,50 @@ mod tests {
             assert_eq!(seen.len() + cache.free.len(), cache.entries.len());
             assert_eq!(seen.len(), cache.index.values().map(HashMap::len).sum::<usize>());
         }
+    }
+
+    #[test]
+    fn mixed_plane_size_slab_reclamation_avoids_unslabbed_fallback() {
+        // Fill a 64 MiB slabbed cache with plane size A (2 MiB + 1 MiB) so all slabs
+        // are partitioned into size A, then load plane size B (3 MiB + 512 KiB, like
+        // MXFP4 MTP experts alongside 3-bit routed experts). Slab reclamation must
+        // recycle a full slab cleanly without setting `has_unslabbed` or failing.
+        let gpu = Linear::new().unwrap();
+        let file = input(&vec![7u8; 4 << 20]);
+        let mut cache = ExpertCache::new(vec![file], 64 << 20).unwrap();
+        cache.preflight_slab(&gpu).unwrap();
+        assert!(cache.slab_enabled());
+        // Plane A: 3-range affine (2 MiB + 512 KiB + 512 KiB = 3 MiB each) -> 80 entries > 64 MiB + 2 slabs
+        let w_a = 0..(2 << 20);
+        let s_a = (2 << 20)..((2 << 20) + (512 << 10));
+        let b_a = ((2 << 20) + (512 << 10))..(3 << 20);
+        for e in 0..80 {
+            cache
+                .schedule(
+                    "routed",
+                    e,
+                    vec![(0, w_a.clone()), (0, s_a.clone()), (0, b_a.clone())],
+                    Some((&gpu, false)),
+                )
+                .unwrap();
+            assert!(cache.get("routed", e).unwrap().unwrap().packed().is_some());
+        }
+        assert!(cache.slab_enabled());
+        // Plane B: 2-range MXFP4 (1536 KiB + 256 KiB = 1792 KiB != 3 MiB)
+        let w_b = 0..(1536 << 10);
+        let s_b = (1536 << 10)..(1792 << 10);
+        for e in 0..10 {
+            cache
+                .schedule(
+                    "mtp",
+                    e,
+                    vec![(0, w_b.clone()), (0, s_b.clone())],
+                    Some((&gpu, false)),
+                )
+                .unwrap();
+            let p = cache.get("mtp", e).unwrap().unwrap();
+            assert!(p.packed().is_some(), "MTP expert {e} fell back off Metal slab");
+        }
+        assert!(cache.slab_enabled(), "mixed plane sizes must never poison slab_enabled()");
     }
 }

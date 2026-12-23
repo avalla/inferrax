@@ -143,6 +143,8 @@ impl ExpertBuffer {
 
     pub(crate) fn is_slabbed(&self) -> bool { self.slab.is_some() }
 
+    pub(crate) fn slab_id(&self) -> Option<usize> { self.slab.as_ref().map(|(_, id, _)| *id) }
+
     pub(crate) fn packed(&self) -> &Packed { &self.packed }
 
     pub(crate) fn pack_lanes(&mut self, weights: usize) {

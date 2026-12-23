@@ -3,7 +3,13 @@
 typedef struct {
     uint32_t nk, heads, dk, dv, conv, gate, rotary, pos;
     float eps, theta, offset;
+    int32_t rope_delta;
 } AttentionShape;
+
+typedef struct {
+    uint64_t axis_lo;
+    uint64_t axis_hi;
+} MropeParams;
 
 typedef struct {
     uint32_t n_heads, head_dim, compress_ratio, block_topk;
@@ -185,6 +191,10 @@ typedef struct {
     QsaShape qsa;
     void **qsa_raw_states[8];
     void **qsa_block_states[8];
+    const uint32_t *mrope_pos;
+    const uint32_t *qsa_blk_mrope_pos;
+    uint64_t mrope_axis_lo;
+    uint64_t mrope_axis_hi;
 } AttentionLayer;
 
 typedef struct {
@@ -664,17 +674,23 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
         }
         if (prof) prof_stage(prof, command, &encoder, s.conv ? ProfDeltaAttn : ProfGqaAttn);
         else staging_barrier(linear, encoder);
+        bool has_mrope = (item->mrope_pos != NULL && sequences == 1);
+        MropeParams mp = {item->mrope_axis_lo, item->mrope_axis_hi};
         if (has_qsa) {
             QsaShape qsa = item->qsa;
             uint32_t b_start = shape->pos / qsa.compress_ratio;
             uint32_t b_end = (shape->pos + (uint32_t)span) / qsa.compress_ratio;
             uint32_t n_blocks = b_end > b_start ? (b_end - b_start) : 0u;
-            [encoder setComputePipelineState:linear->pipelines[QsaPrepareQk]];
+            [encoder setComputePipelineState:linear->pipelines[has_mrope ? QsaPrepareQkMrope : QsaPrepareQk]];
             [encoder setBytes:shape length:sizeof(*shape) atIndex:0];
             [encoder setBytes:&qsa length:sizeof(qsa) atIndex:1];
             [encoder setBuffer:weightsBuf offset:weightsOff atIndex:3];
             [encoder setBuffer:linear->staging offset:stop atIndex:6];
             [encoder setBuffer:linear->staging offset:invalid atIndex:7];
+            if (has_mrope) {
+                [encoder setBytes:item->mrope_pos length:span * 3u * sizeof(uint32_t) atIndex:8];
+                [encoder setBytes:&mp length:sizeof(mp) atIndex:9];
+            }
             for (size_t r = 0; r < sequences; ++r) {
                 size_t t = r * span;
                 QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, b_end, (uint32_t)t, 0u, 0u, 0u};
@@ -688,11 +704,16 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
                 [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
             if (n_blocks > 0u) {
-                [encoder setComputePipelineState:linear->pipelines[QsaPoolBlocks]];
+                bool blk_mrope = (has_mrope && item->qsa_blk_mrope_pos != NULL);
+                [encoder setComputePipelineState:linear->pipelines[blk_mrope ? QsaPoolBlocksMrope : QsaPoolBlocks]];
                 [encoder setBytes:shape length:sizeof(*shape) atIndex:0];
                 [encoder setBytes:&qsa length:sizeof(qsa) atIndex:1];
                 [encoder setBuffer:weightsBuf offset:weightsOff atIndex:3];
                 [encoder setBuffer:linear->staging offset:stop atIndex:6];
+                if (blk_mrope) {
+                    [encoder setBytes:item->qsa_blk_mrope_pos length:(size_t)n_blocks * 3u * sizeof(uint32_t) atIndex:7];
+                    [encoder setBytes:&mp length:sizeof(mp) atIndex:8];
+                }
                 for (size_t r = 0; r < sequences; ++r) {
                     size_t t = r * span;
                     QsaRunParams qp = {shape->pos, (uint32_t)span, qsa_score_stride, b_end, (uint32_t)t, 0u, 0u, 0u};
@@ -727,7 +748,7 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
             MTLSizeMake(s.heads + s.nk, span, 1), MTLSizeMake(s.heads * (s.pos + 1), span, 1),
             MTLSizeMake(s.heads, span, 1), MTLSizeMake((s.heads * s.dk + 31) / 32, span, 1),
         };
-        bool fused_gqa_all = !s.conv && span == 1 && s.dk > 0 && s.dk <= 256 && s.dk % 4 == 0 &&
+        bool fused_gqa_all = !s.conv && !has_mrope && span == 1 && s.dk > 0 && s.dk <= 256 && s.dk % 4 == 0 &&
             s.rotary <= s.dk && s.rotary % 2 == 0 && s.pos < 512 && s.heads % s.nk == 0 &&
             linear->pipelines[GqaAll1].maxTotalThreadsPerThreadgroup >= 256;
         bool fused_delta_cp = s.conv == 4 && s.dk == 128 && s.dv == 128 &&
@@ -754,7 +775,11 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
                             : (span == 3 || span == 5 || span == 6) ? 3u : 4u;
         if (use_qsa_sparse) {
             // Stage 0: GqaPrepare (Q/K norm + RoPE + append KV)
-            [encoder setComputePipelineState:linear->pipelines[GqaPrepare]];
+            [encoder setComputePipelineState:linear->pipelines[has_mrope ? GqaPrepareMrope : GqaPrepare]];
+            if (has_mrope) {
+                [encoder setBytes:item->mrope_pos length:span * 3u * sizeof(uint32_t) atIndex:12];
+                [encoder setBytes:&mp length:sizeof(mp) atIndex:13];
+            }
             for (size_t t = 0; t < count; t += span) {
                 size_t r = t / span;
                 uint32_t window[] = {(uint32_t)span, (uint32_t)t, 0u, 0u, 0u, 0u};
@@ -824,16 +849,21 @@ bool emlx_attention_apply(void *handle, const AttentionLayer *layers, size_t dep
                 [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
         } else for (unsigned stage = 0; stage < stages; ++stage) {
+            unsigned gqa_prep_k = has_mrope ? GqaPrepareMrope : GqaPrepare;
             unsigned kernel = fused_gqa_all     ? GqaAll1
-                            : fused_gqa_split   ? (stage == 0 ? GqaPrepare : (stage == 1 ? gqa_split_kernel : GqaFlashReduce))
-                            : fused_gqa         ? (stage == 0 ? GqaPrepare : (fused_gqa512 ? GqaFused512 : fused_gqa_flash ? GqaFlash : GqaFused))
+                            : fused_gqa_split   ? (stage == 0 ? gqa_prep_k : (stage == 1 ? gqa_split_kernel : GqaFlashReduce))
+                            : fused_gqa         ? (stage == 0 ? gqa_prep_k : (fused_gqa512 ? GqaFused512 : fused_gqa_flash ? GqaFlash : GqaFused))
                             : fused_delta_head1 ? DeltaAllHead1
                             : fused_delta_head  ? DeltaAllHead
                             : fused_delta_all   ? DeltaAllPair
                             : fused_delta_ug    ? (stage == 0 ? DeltaConvPrepare : DeltaUpdateGate)
                             : fused_delta_cp    ? (stage == 0 ? DeltaConvPrepare : (stage == 1 ? DeltaUpdate : DeltaGate))
-                                                : (s.conv ? DeltaConv : GqaPrepare) + stage;
+                                                : (s.conv ? (DeltaConv + stage) : (stage == 0 ? gqa_prep_k : (GqaPrepare + stage)));
             [encoder setComputePipelineState:linear->pipelines[kernel]];
+            if (kernel == GqaPrepareMrope) {
+                [encoder setBytes:item->mrope_pos length:span * 3u * sizeof(uint32_t) atIndex:12];
+                [encoder setBytes:&mp length:sizeof(mp) atIndex:13];
+            }
             for (size_t t = 0; t < count; t += span) {
                 if (!stage || sequences > 1) {
                     size_t r = t / span;

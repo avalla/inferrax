@@ -6,8 +6,9 @@ mod prefill;
 
 use crate::checkpoint::Checkpoint;
 use crate::linear::NativeProjection;
-use crate::linear::attention::{CachedFinalBindings, CachedPleBindings, CachedRouteBindings, FinalOut, FinalSpec, LogPool, MAX_ROUTED_ROWS, PleBinding, PleRoute, PleState, Route, RoutedInput, State};
+use crate::linear::attention::{CachedFinalBindings, CachedPleBindings, CachedRouteBindings, FinalOut, FinalSpec, LogPool, MAX_ROUTED_ROWS, MropeChunk, PleBinding, PleRoute, PleState, Route, RoutedInput, State};
 use crate::qwen::{self, dim};
+use crate::vision::PromptMultimodal;
 use math::{NGrams, STREAMS, ShortConv, gate, inject, mix, norm};
 use serde_json::Value;
 use std::rc::Rc;
@@ -46,6 +47,7 @@ pub(crate) struct Qwen4 {
     width: usize,
     eps: f32,
     limit: usize,
+    rope_delta: i32,
 }
 
 struct LayerMeta {
@@ -71,6 +73,7 @@ pub(crate) struct Snapshot {
 
 pub(crate) struct Qwen4PromptSnap {
     pub(crate) pos: usize,
+    rope_delta: i32,
     delta_bufs: Option<crate::linear::BufferSnapshot>,
     qk_slots: Vec<u32>,
     ple_bufs: Option<crate::linear::BufferSnapshot>,
@@ -167,6 +170,7 @@ impl Qwen4 {
                     width: tpl.width,
                     eps: tpl.eps,
                     limit: tpl.limit,
+                    rope_delta: 0,
                 });
             }
         }
@@ -269,10 +273,19 @@ impl Qwen4 {
                 }));
             }
         }
-        Ok(Self { layers, embed_base, final_base, head, embed_id, final_ids, lm_head_id, cached_final, log_pool: LogPool::new(), embed_buf: Vec::new(), width, eps, limit })
+        Ok(Self { layers, embed_base, final_base, head, embed_id, final_ids, lm_head_id, cached_final, log_pool: LogPool::new(), embed_buf: Vec::new(), width, eps, limit, rope_delta: 0 })
     }
 
     pub(crate) fn context_limit(&self) -> usize { self.limit }
+
+    pub(crate) fn set_rope_delta(&mut self, delta: i32) {
+        self.rope_delta = delta;
+        for l in &mut self.layers {
+            if let Some(st) = l.block.resident_state() {
+                st.set_rope_delta(delta);
+            }
+        }
+    }
 
     pub(crate) fn set_context_limit(&mut self, limit: usize) {
         self.limit = limit;
@@ -329,7 +342,7 @@ impl Qwen4 {
         } else {
             Some(gpu.clone_buffers(&ple_ptrs)?)
         };
-        Some(Qwen4PromptSnap { pos, delta_bufs, qk_slots, ple_bufs, ple_meta })
+        Some(Qwen4PromptSnap { pos, rope_delta: self.rope_delta, delta_bufs, qk_slots, ple_bufs, ple_meta })
     }
 
     pub(crate) fn restore_prompt_snapshot(&mut self, c: &Checkpoint, snap: &Qwen4PromptSnap) -> bool {
@@ -366,7 +379,9 @@ impl Qwen4 {
         for (l, &qk) in self.layers.iter_mut().zip(&snap.qk_slots) {
             let Some(st) = l.block.resident_state() else { return false };
             st.restore_prompt_meta(snap.pos, qk);
+            st.set_rope_delta(snap.rope_delta);
         }
+        self.rope_delta = snap.rope_delta;
         let mut ple_i = 0;
         for l in &mut self.layers {
             if let Some(p) = &mut l.ple {
@@ -437,6 +452,35 @@ impl Qwen4 {
         check_position(pos, self.limit)
     }
 
+    fn embed_into_at(
+        &self,
+        c: &Checkpoint,
+        token: u32,
+        pos: usize,
+        mm: Option<&PromptMultimodal>,
+        dst: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        if let Some(vis) = mm.and_then(|m| m.embed_at(pos)) {
+            if vis.len() != self.width {
+                return Err(format!("invalid vision embedding width {} != {}", vis.len(), self.width));
+            }
+            dst.clear();
+            let target_cap = STREAMS * self.width;
+            if dst.capacity() < target_cap { dst.reserve(target_cap); }
+            for _ in 0..STREAMS {
+                dst.extend_from_slice(vis);
+            }
+            return Ok(());
+        }
+        self.embed_into(c, token, dst)
+    }
+
+    fn embed_at(&self, c: &Checkpoint, token: u32, pos: usize, mm: Option<&PromptMultimodal>) -> Result<Vec<f32>, String> {
+        let mut embed = Vec::with_capacity(STREAMS * self.width);
+        self.embed_into_at(c, token, pos, mm, &mut embed)?;
+        Ok(embed)
+    }
+
     fn embed_into(&self, c: &Checkpoint, token: u32, dst: &mut Vec<f32>) -> Result<(), String> {
         dst.clear();
         let target_cap = STREAMS * self.width;
@@ -452,12 +496,6 @@ impl Qwen4 {
         Ok(())
     }
 
-    fn embed(&self, c: &Checkpoint, token: u32) -> Result<Vec<f32>, String> {
-        let mut embed = Vec::with_capacity(STREAMS * self.width);
-        self.embed_into(c, token, &mut embed)?;
-        Ok(embed)
-    }
-
     /// Optional DFlash2 target feature capture: for each target layer ID `L` in
     /// `capture_layers`, captures the next layer's (`L + 1`) `attn_hyper_connection`
     /// mixed output (or the final `hyper_connection_mixer` output if `L + 1 == num_layers`),
@@ -467,7 +505,7 @@ impl Qwen4 {
     /// GPU command, returning precomputed token IDs when available.
     pub(crate) fn forward_batch_capturing(
         c: &Checkpoint,
-        rows: &mut [(&mut Self, &[u32], usize)],
+        rows: &mut [(&mut Self, &[u32], usize, Option<&PromptMultimodal>)],
         capture_layers: Option<&[usize]>,
         greedy_head: Option<(&str, bool)>,
     ) -> Vec<Result<BatchOut, String>>
@@ -489,25 +527,53 @@ impl Qwen4 {
         if rows.len() == 1 && rows[0].1.len() == 1 && count <= State::MAX_DEPTH
             && c.supports_resident_projections() && rows[0].0.layers[0].block.mlp.is_routed()
         {
-            let (state, tokens, start) = &mut rows[0];
+            let (state, tokens, start, mm) = &mut rows[0];
             let mut embed_buf = std::mem::take(&mut state.embed_buf);
-            let embed_res = state.embed_into(c, tokens[0], &mut embed_buf);
+            let embed_res = state.embed_into_at(c, tokens[0], *start, *mm, &mut embed_buf);
             if let Ok(()) = embed_res {
                 let eps = state.eps;
                 let final_spec = build_final_spec(
                     c, final_base, state.final_ids, state.lm_head_id,
                     Some(&state.cached_final), greedy_head, final_cap_slot.is_some(),
                 ).ok().flatten();
+                let mrope_buf = mm.and_then(|m| {
+                    m.chunk_needs_mrope(*start, 1)
+                        .then(|| (m.chunk_mrope_flat(*start, 1), m.axis_bits))
+                });
+                let qsa_blk_buf = mm.and_then(|m| {
+                    mrope_buf.as_ref()?;
+                    let r = state.layers.iter_mut()
+                        .find_map(|l| l.block.resident_state().filter(|s| s.qsa_val().block_topk > 0).map(|s| s.qsa_val().compress_ratio as usize))?;
+                    let b0 = *start / r;
+                    let b1 = (*start + 1) / r;
+                    (b1 > b0).then(|| {
+                        let mut v = Vec::with_capacity((b1 - b0) * 3);
+                        for b in b0..b1 { v.extend_from_slice(&m.mrope_at(b * r)); }
+                        v
+                    })
+                });
+                let mrope = mrope_buf.as_ref().map(|(pos, bits)| MropeChunk {
+                    pos,
+                    qsa_blk_pos: qsa_blk_buf.as_deref(),
+                    axis_bits: *bits,
+                });
                 let res = {
                     let mut seq = [(&mut state.layers[..], *tokens)];
                     let xs = [embed_buf.as_slice()];
-                    routed_span(c, &mut seq, &xs, *start, eps, 0, cap_ids, final_spec)
+                    routed_span(c, &mut seq, &xs, *start, eps, 0, cap_ids, final_spec, mrope)
                 };
                 state.embed_buf = embed_buf;
                 match res {
                     Ok((advanced, batch, layer_caps, Some(out)))
                         if advanced == count && batch.len() == 1 && batch[0].failure.is_none() =>
                     {
+                        if let Some(m) = *mm {
+                            if !m.is_empty() {
+                                let end = *start + 1;
+                                let next_p = m.mrope_at(end)[0] as i64;
+                                state.set_rope_delta((next_p - end as i64) as i32);
+                            }
+                        }
                         let mut captured = if cap_k == 0 { Vec::new() } else { vec![vec![0.0f32; cap_k * width]] };
                         for (slot, data) in layer_caps {
                             captured[0][slot * width..(slot + 1) * width].copy_from_slice(&data[..width]);
@@ -535,7 +601,7 @@ impl Qwen4 {
             }
         }
 
-        let mut captures: Vec<Vec<Vec<f32>>> = rows.iter().map(|(_, tokens, _)| {
+        let mut captures: Vec<Vec<Vec<f32>>> = rows.iter().map(|(_, tokens, _, _)| {
             if cap_k == 0 { Vec::new() }
             else { vec![vec![0.0f32; cap_k * width]; tokens.len()] }
         }).collect();
@@ -565,8 +631,8 @@ impl Qwen4 {
             };
             streams = vec![vec![resolved]];
         } else {
-            streams = rows.iter().map(|(state, tokens, _)| {
-                tokens.iter().map(|&token| state.embed(c, token)).collect()
+            streams = rows.iter().map(|(state, tokens, start, mm)| {
+                tokens.iter().enumerate().map(|(j, &token)| state.embed_at(c, token, *start + j, *mm)).collect()
             }).collect();
         }
         let mut span_errors = vec![None; rows.len()];
@@ -591,28 +657,54 @@ impl Qwen4 {
                 let mut routed = Vec::new();
                 // Equal-length spans at the same position share the stateless
                 // grids. No padding, cross-request attention or replay on miss.
-                let ready: Vec<_> = rows.iter().zip(&streams).enumerate().filter_map(|(r, ((_, _, start), span))| {
+                let ready: Vec<_> = rows.iter().zip(&streams).enumerate().filter_map(|(r, ((state, _, start, mm), span))| {
                     let len = span.iter().take_while(|x| x.is_ok()).count();
-                    (!handled[r] && len != 0).then_some((r, *start, len))
+                    let needs_mrope = mm.is_some_and(|m| m.chunk_needs_mrope(*start, len));
+                    (!handled[r] && len != 0).then_some((r, *start, len, state.rope_delta, needs_mrope))
                 }).collect();
-                for group in ready.chunk_by(|a, b| a.1 == b.1 && a.2 == b.2) {
-                    let (_, start, len) = group[0];
+                for group in ready.chunk_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && !a.4 && !b.4) {
+                    let (r0, start, len, _, needs_mrope) = group[0];
                     let final_ids = rows[0].0.final_ids;
                     let lm_head_id = rows[0].0.lm_head_id;
                     let cached_final = rows[0].0.cached_final.clone();
-                    let end = count.min(i + group.iter().map(|&(r, _, _)| depth[r]).min().unwrap_or(1));
+                    let end = count.min(i + group.iter().map(|&(r, _, _, _, _)| depth[r]).min().unwrap_or(1));
+                    let mrope_buf = if needs_mrope {
+                        rows[r0].3.map(|m| (m.chunk_mrope_flat(start, len), m.axis_bits))
+                    } else {
+                        None
+                    };
+                    let qsa_blk_buf = if needs_mrope {
+                        rows[r0].3.and_then(|m| {
+                            let r = rows[r0].0.layers[i..end].iter_mut()
+                                .find_map(|l| l.block.resident_state().filter(|s| s.qsa_val().block_topk > 0).map(|s| s.qsa_val().compress_ratio as usize))?;
+                            let b0 = start / r;
+                            let b1 = (start + len) / r;
+                            (b1 > b0).then(|| {
+                                let mut v = Vec::with_capacity((b1 - b0) * 3);
+                                for b in b0..b1 { v.extend_from_slice(&m.mrope_at(b * r)); }
+                                v
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    let mrope = mrope_buf.as_ref().map(|(pos, bits)| MropeChunk {
+                        pos,
+                        qsa_blk_pos: qsa_blk_buf.as_deref(),
+                        axis_bits: *bits,
+                    });
                     let mut layers: Vec<_> = rows.iter_mut().enumerate()
                         .filter(|(r, _)| group.iter().any(|g| g.0 == *r))
-                        .map(|(_, (state, tokens, _))| (&mut state.layers[i..end], &tokens[..len])).collect();
-                    let xs: Vec<_> = group.iter().flat_map(|&(r, _, _)| streams[r][..len].iter().filter_map(|x| x.as_deref().ok())).collect();
+                        .map(|(_, (state, tokens, _, _))| (&mut state.layers[i..end], &tokens[..len])).collect();
+                    let xs: Vec<_> = group.iter().flat_map(|&(r, _, _, _, _)| streams[r][..len].iter().filter_map(|x| x.as_deref().ok())).collect();
                     let final_spec = if end == count {
                         build_final_spec(c, final_base, final_ids, lm_head_id, Some(&cached_final), greedy_head, final_cap_slot.is_some()).ok().flatten()
                     } else { None };
-                    match routed_span(c, &mut layers, &xs, start, eps, i, cap_ids, final_spec) {
+                    match routed_span(c, &mut layers, &xs, start, eps, i, cap_ids, final_spec, mrope) {
                         Ok((0, _, _, _)) => continue, // no submission, eligible for the ordinary path
                         Ok((advanced, batch, layer_caps, final_out)) => {
                             for (slot, data) in layer_caps {
-                                for (gi, &(r, _, _)) in group.iter().enumerate() {
+                                for (gi, &(r, _, _, _, _)) in group.iter().enumerate() {
                                     for t in 0..len {
                                         let src = &data[(gi * len + t) * width..][..width];
                                         captures[r][t][slot * width..(slot + 1) * width].copy_from_slice(src);
@@ -620,7 +712,7 @@ impl Qwen4 {
                                 }
                             }
                             let mut batch = batch.into_iter();
-                            for &(r, _, _) in group {
+                            for &(r, _, _, _, _) in group {
                                 next[r] = i + advanced;
                                 for (t, row) in batch.by_ref().take(len).enumerate() {
                                     if let Some(error) = row.failure {
@@ -640,7 +732,7 @@ impl Qwen4 {
                                 let mut hidden_it = out.hidden.into_iter();
                                 let last_only = greedy_head.is_some_and(|(_, lo)| lo);
                                 let mut tok_it = out.tokens.map(Vec::into_iter);
-                                for &(r, _, _) in group {
+                                for &(r, _, _, _, _) in group {
                                     let h: Vec<Vec<f32>> = if hidden_empty {
                                         Vec::new()
                                     } else {
@@ -659,12 +751,12 @@ impl Qwen4 {
                                 }
                             }
                         },
-                        Err(error) => for &(r, _, _) in group {
+                        Err(error) => for &(r, _, _, _, _) in group {
                             streams[r].clear();
                             span_errors[r] = Some(error.clone());
                         },
                     }
-                    for &(r, _, _) in group { handled[r] = true; }
+                    for &(r, _, _, _, _) in group { handled[r] = true; }
                 }
                 routed.sort_by_key(|entry| entry.0);
                 // The fallback SwiGLU grids still take at most eight inputs per expert.
@@ -706,7 +798,7 @@ impl Qwen4 {
             }
             for span in attention.chunk_by(|a, b| a.0 == b.0) {
                 let r = span[0].0;
-                let (state, _, start) = &mut rows[r];
+                let (state, _, start, _) = &mut rows[r];
                 let xs: Vec<_> = span.iter().map(|(_, _, x, _)| x.as_slice()).collect();
                 match state.layers[i].block.attend_span(c, &xs, *start, 1.) {
                     Err(error) => {
@@ -739,6 +831,17 @@ impl Qwen4 {
                 }
             }
         }
+        for (r, (state, tokens, start, mm)) in rows.iter_mut().enumerate() {
+            if span_errors[r].is_none() {
+                if let Some(m) = *mm {
+                    if !m.is_empty() {
+                        let end = *start + tokens.len();
+                        let next_p = m.mrope_at(end)[0] as i64;
+                        state.set_rope_delta((next_p - end as i64) as i32);
+                    }
+                }
+            }
+        }
         // The last mixer is stateless too. When all rows completed the fused
         // GPU tail, return directly without another wait.
         if fused_hidden.iter().all(Option::is_some) && span_errors.iter().all(Option::is_none) {
@@ -766,7 +869,7 @@ impl Qwen4 {
             }
         }
         rows.iter().zip(streams).zip(span_errors).zip(captures).zip(fused_hidden).zip(fused_greedy)
-            .map(|((((((state, _, start), span), error), mut cap), fh), fg)| {
+            .map(|((((((state, _, start, _), span), error), mut cap), fh), fg)| {
                 if let Some(error) = error { return Err(error); }
                 if let Some(hidden) = fh {
                     return Ok(BatchOut { hidden, captured: cap, greedy: fg });
@@ -932,7 +1035,8 @@ fn mix_active(c: &Checkpoint, base: &str, spans: &mut [Vec<Result<Vec<f32>, Stri
 }
 
 fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams: &[&[f32]], pos: usize, eps: f32,
-               first_layer: usize, capture_layers: &[usize], final_spec: Option<FinalSpec<'_>>)
+               first_layer: usize, capture_layers: &[usize], final_spec: Option<FinalSpec<'_>>,
+               mrope: Option<MropeChunk<'_>>)
     -> Result<(usize, Vec<RoutedInput>, Vec<(usize, Vec<f32>)>, Option<FinalOut>), String>
 {
     let batch_size = sequences.len();
@@ -1001,7 +1105,7 @@ fn routed_span(c: &Checkpoint, sequences: &mut [(&mut [Layer], &[u32])], streams
     }
     let slabs = cache.as_deref().map_or(&[][..], |c| c.slab_handles());
     let tail = (routes.len() == total_layers).then_some(final_spec).flatten();
-    let (advanced, rows, final_out) = State::routed(c.gpu()?, &mut routes, streams, pos, eps, slabs, tail)
+    let (advanced, rows, final_out) = State::routed(c.gpu()?, &mut routes, streams, pos, eps, slabs, tail, mrope)
         .map_err(|e| format!("Qwen4 at positions {pos}..{}: {e}", pos + span))?;
     drop(cache);
     let any_selected = routes[..advanced].iter().any(|r| {
@@ -1295,10 +1399,10 @@ impl Ple {
 
     // Hash and convolve in sequence order. Only the key/value projections
     // are stateless and can be shared or retried on individual embeddings.
-    fn apply_batch(c: &Checkpoint, base: &str, layer: usize, rows: &mut [(&mut Qwen4, &[u32], usize)],
+    fn apply_batch(c: &Checkpoint, base: &str, layer: usize, rows: &mut [(&mut Qwen4, &[u32], usize, Option<&PromptMultimodal>)],
                    streams: &mut [Vec<Result<Vec<f32>, String>>], eps: f32, handled: &[bool]) {
         let mut inputs = Vec::new();
-        for (r, ((state, tokens, _), span)) in rows.iter_mut().zip(&mut *streams).enumerate() {
+        for (r, ((state, tokens, _, _), span)) in rows.iter_mut().zip(&mut *streams).enumerate() {
             if handled[r] { continue; }
             let Some(ple) = &mut state.layers[layer].ple else { continue };
             for (t, (&token, row)) in tokens.iter().zip(span).enumerate() {

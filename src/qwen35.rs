@@ -4,6 +4,7 @@
 
 use crate::linear::{NativeProjection, Packed};
 use crate::qwen::{CpuAttentionSnap, Layer, dim, eps, norm, width};
+use crate::vision::PromptMultimodal;
 use crate::Checkpoint;
 use safetensors::Dtype;
 use serde_json::Value;
@@ -62,6 +63,10 @@ struct Q35RunConfig {
     final_norm_buf: *mut c_void,
     final_norm_off: u32,
     do_greedy: u32,
+    rope_delta: i32,
+    mrope_pos: *const u32,
+    mrope_axis_lo: u64,
+    mrope_axis_hi: u64,
     lm_head: NativeProjection,
 }
 
@@ -176,6 +181,7 @@ struct GpuQwen35 {
     linear_sigmoid_gate: bool,
     eps: f32,
     norm_offset: f32,
+    rope_delta: i32,
     x_scratch: Vec<f32>,
     row_scratch: Vec<f32>,
 }
@@ -380,6 +386,7 @@ impl GpuQwen35 {
             linear_sigmoid_gate,
             eps: eps_val,
             norm_offset,
+            rope_delta: 0,
             x_scratch: Vec::new(),
             row_scratch: Vec::with_capacity(hidden),
         }))
@@ -391,6 +398,7 @@ impl GpuQwen35 {
         tokens: &[u32],
         start_pos: usize,
         emit_greedy: bool,
+        mm: Option<&PromptMultimodal>,
     ) -> Result<(Vec<f32>, Option<u32>), String> {
         let gpu = c.gpu()?;
         let hidden = self.hidden;
@@ -438,14 +446,26 @@ impl GpuQwen35 {
 
             self.x_scratch.clear();
             self.x_scratch.reserve(take * hidden);
-            for &tok in slab {
-                self.row_scratch.clear();
-                let n = c.row_into_by_id(self.embed_id, &self.embed_base, tok as usize, &mut self.row_scratch)?;
-                if n != hidden {
-                    return Err(format!("embed_tokens: expected {hidden}, got {n}"));
+            let slab_start = start_pos + done;
+            for (j, &tok) in slab.iter().enumerate() {
+                if let Some(vis) = mm.and_then(|m| m.embed_at(slab_start + j)) {
+                    if vis.len() != hidden {
+                        return Err(format!("vision embed width {} != hidden {hidden}", vis.len()));
+                    }
+                    self.x_scratch.extend_from_slice(vis);
+                } else {
+                    self.row_scratch.clear();
+                    let n = c.row_into_by_id(self.embed_id, &self.embed_base, tok as usize, &mut self.row_scratch)?;
+                    if n != hidden {
+                        return Err(format!("embed_tokens: expected {hidden}, got {n}"));
+                    }
+                    self.x_scratch.extend_from_slice(&self.row_scratch);
                 }
-                self.x_scratch.extend_from_slice(&self.row_scratch);
             }
+            let slab_mrope = mm.and_then(|m| {
+                m.chunk_needs_mrope(slab_start, take)
+                    .then(|| (m.chunk_mrope_flat(slab_start, take), m.axis_bits))
+            });
 
             let run_cfg = Q35RunConfig {
                 hidden: hidden as u32,
@@ -461,7 +481,7 @@ impl GpuQwen35 {
                 linear_dv: self.linear_dv as u32,
                 conv_kernel: self.conv_kernel as u32,
                 linear_sigmoid_gate: u32::from(self.linear_sigmoid_gate),
-                base_pos: (start_pos + done) as u32,
+                base_pos: slab_start as u32,
                 kv_fp16: u32::from(c.kv_fp16()),
                 eps: self.eps,
                 norm_offset: self.norm_offset,
@@ -474,6 +494,10 @@ impl GpuQwen35 {
                 final_norm_buf: self.final_norm_buf.handle.as_ptr(),
                 final_norm_off: 0,
                 do_greedy: u32::from(is_last && emit_greedy),
+                rope_delta: self.rope_delta,
+                mrope_pos: slab_mrope.as_ref().map_or(ptr::null(), |(v, _)| v.as_ptr()),
+                mrope_axis_lo: slab_mrope.as_ref().map_or(0, |(_, b)| b[0]),
+                mrope_axis_hi: slab_mrope.as_ref().map_or(0, |(_, b)| b[1]),
                 lm_head,
             };
 
@@ -497,12 +521,20 @@ impl GpuQwen35 {
             }
             done += take;
         }
+        if let Some(m) = mm {
+            if !m.is_empty() {
+                let end = start_pos + tokens.len();
+                let next_p = m.mrope_at(end)[0] as i64;
+                self.rope_delta = (next_p - end as i64) as i32;
+            }
+        }
         Ok((last_hidden, emit_greedy.then_some(greedy_tok)))
     }
 }
 
 pub(crate) struct Qwen35PromptSnap {
     pub(crate) pos: usize,
+    rope_delta: i32,
     linear_bufs: Option<crate::linear::BufferSnapshot>,
     qk_slots: Vec<u32>,
     cpu_layers: Option<Vec<CpuAttentionSnap>>,
@@ -516,6 +548,7 @@ pub(crate) struct Qwen35 {
     offset: f32,
     eps: f32,
     width: usize,
+    rope_delta: i32,
 }
 
 // mlx-lm folds 1 into Qwen3 norms when transposing HF [C,1,K] to [C,K,1].
@@ -561,7 +594,7 @@ impl Qwen35 {
         let hidden = dim(cfg, "hidden_size")?;
         let gpu = GpuQwen35::try_new(c, model, &head, &layers, offset, eps_val, hidden)?;
         Ok(Self {
-            model, head, layers, gpu, offset, eps: eps_val, width: hidden,
+            model, head, layers, gpu, offset, eps: eps_val, width: hidden, rope_delta: 0,
         })
     }
 
@@ -570,6 +603,7 @@ impl Qwen35 {
             let cpu_layers: Option<Vec<_>> = self.layers.iter().map(Layer::snapshot_cpu_state).collect();
             return Some(Qwen35PromptSnap {
                 pos,
+                rope_delta: self.rope_delta,
                 linear_bufs: None,
                 qk_slots: Vec::new(),
                 cpu_layers: Some(cpu_layers?),
@@ -591,7 +625,7 @@ impl Qwen35 {
         } else {
             Some(c.gpu().ok()?.clone_buffers(&ptrs)?)
         };
-        Some(Qwen35PromptSnap { pos, linear_bufs, qk_slots, cpu_layers: None })
+        Some(Qwen35PromptSnap { pos, rope_delta: gpu.rope_delta, linear_bufs, qk_slots, cpu_layers: None })
     }
 
     pub(crate) fn restore_prompt_snapshot(&mut self, c: &Checkpoint, snap: &Qwen35PromptSnap) -> bool {
@@ -600,6 +634,7 @@ impl Qwen35 {
             if cpu_snaps.len() != self.layers.len() {
                 return false;
             }
+            self.rope_delta = snap.rope_delta;
             return self.layers.iter_mut().zip(cpu_snaps).all(|(l, s)| l.restore_cpu_state(s));
         };
         if snap.qk_slots.len() != gpu.layers.len() {
@@ -620,6 +655,8 @@ impl Qwen35 {
         for (l, &qk) in gpu.layers.iter_mut().zip(&snap.qk_slots) {
             l.qk_slot = qk;
         }
+        gpu.rope_delta = snap.rope_delta;
+        self.rope_delta = snap.rope_delta;
         true
     }
 
@@ -629,20 +666,34 @@ impl Qwen35 {
         tokens: &[u32],
         start_pos: usize,
         emit_greedy: bool,
+        mm: Option<&PromptMultimodal>,
     ) -> Result<(Vec<f32>, Option<u32>), String> {
         if let Some(gpu) = &mut self.gpu {
-            return gpu.forward_chunk(c, tokens, start_pos, emit_greedy);
+            let res = gpu.forward_chunk(c, tokens, start_pos, emit_greedy, mm)?;
+            self.rope_delta = gpu.rope_delta;
+            return Ok(res);
         }
         let mut hidden = Vec::new();
         for (i, &tok) in tokens.iter().enumerate() {
-            hidden = self.forward(c, tok, start_pos + i)
-                .map_err(|e| format!("position {}: {e}", start_pos + i))?;
+            let pos = start_pos + i;
+            let x_override = mm.and_then(|m| m.embed_at(pos));
+            hidden = self.forward_with_embed(c, tok, pos, x_override)
+                .map_err(|e| format!("position {pos}: {e}"))?;
+        }
+        if let Some(m) = mm {
+            if !m.is_empty() {
+                let end = start_pos + tokens.len();
+                self.rope_delta = (m.mrope_at(end)[0] as i64 - end as i64) as i32;
+            }
         }
         Ok((hidden, None))
     }
 
-    pub(crate) fn forward(&mut self, c: &Checkpoint, token: u32, pos: usize) -> Result<Vec<f32>, String> {
-        let mut x = c.row(&format!("{}.embed_tokens", self.model), token as usize)?;
+    fn forward_with_embed(&mut self, c: &Checkpoint, token: u32, pos: usize, x_override: Option<&[f32]>) -> Result<Vec<f32>, String> {
+        let mut x = match x_override {
+            Some(v) => v.to_vec(),
+            None => c.row(&format!("{}.embed_tokens", self.model), token as usize)?,
+        };
         width("embedding", &x, self.width)?;
         for layer in &mut self.layers {
             let h = norm(c, &format!("{}.input_layernorm", layer.base), &x, self.eps, self.offset)?;

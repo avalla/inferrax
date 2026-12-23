@@ -16,6 +16,10 @@ use crate::{
     ActQuantMode, Checkpoint, DFlash2, QuantFormat,
     scheduler::{CacheLookup, DraftStats, PrefixCacheStats, Scheduler, SchedulerOptions},
     ui::{self, CompletedReqView, DashboardSample, LiveReqView, RequestLog, log_server_request},
+    vision::{
+        EncodedImage, ImageInput, ImageSpan, PromptMultimodal, VisionConfig, VisionEncoder,
+        decode_and_resize_rgb, smart_resize,
+    },
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -393,6 +397,71 @@ impl ChatTokenizer {
         effort: &str,
         opts: &RenderOptions,
     ) -> Result<(Vec<u32>, Option<&'static str>, Vec<usize>), String> {
+        let (ids, think, bounds, _) =
+            self.render_chat_multimodal(messages, tools, effort, opts, None, &[])?;
+        Ok((ids, think, bounds))
+    }
+
+    fn encode_content_with_images(
+        &self,
+        text: &str,
+        vcfg: Option<&VisionConfig>,
+        images: &[EncodedImage],
+        ids: &mut Vec<u32>,
+        spans: &mut Vec<ImageSpan>,
+    ) -> Result<(), String> {
+        const MARKER_START: &str = "\u{E000}IMG_";
+        const MARKER_END: char = '\u{E001}';
+        if vcfg.is_none() || images.is_empty() || !text.contains(MARKER_START) {
+            ids.extend(self.encode_plain(text)?);
+            return Ok(());
+        }
+        let vcfg = vcfg.unwrap();
+        let mut rest = text;
+        while let Some(pos) = rest.find(MARKER_START) {
+            let head = &rest[..pos];
+            if !head.is_empty() {
+                ids.extend(self.encode_plain(head)?);
+            }
+            let after = &rest[pos + MARKER_START.len()..];
+            let Some(end_pos) = after.find(MARKER_END) else {
+                ids.extend(self.encode_plain(&rest[pos..])?);
+                return Ok(());
+            };
+            let idx_str = &after[..end_pos];
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if let Some(img) = images.get(idx) {
+                    ids.push(vcfg.vision_start_token_id);
+                    let start = ids.len();
+                    ids.resize(start + img.n_tokens, vcfg.image_token_id);
+                    spans.push(ImageSpan {
+                        start,
+                        grid_thw: img.grid_thw,
+                        n_tokens: img.n_tokens,
+                        out_hidden: img.out_hidden,
+                        hash: img.hash,
+                        embeds: Arc::clone(&img.embeds),
+                    });
+                    ids.push(vcfg.vision_end_token_id);
+                }
+            }
+            rest = &after[end_pos + MARKER_END.len_utf8()..];
+        }
+        if !rest.is_empty() {
+            ids.extend(self.encode_plain(rest)?);
+        }
+        Ok(())
+    }
+
+    fn render_chat_multimodal(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        effort: &str,
+        opts: &RenderOptions,
+        vcfg: Option<&VisionConfig>,
+        images: &[EncodedImage],
+    ) -> Result<(Vec<u32>, Option<&'static str>, Vec<usize>, Option<Arc<PromptMultimodal>>), String> {
         let effective_tools: &[ToolSpec] = match opts.tool_choice {
             ToolChoice::None => &[],
             _ => tools,
@@ -426,6 +495,7 @@ impl ChatTokenizer {
 
         let mut ids = Vec::new();
         let mut boundaries = Vec::new();
+        let mut spans = Vec::new();
         let initial_think_close: Option<&'static str>;
         match self.kind {
             TemplateKind::Qwen4 => {
@@ -455,14 +525,14 @@ impl ChatTokenizer {
                         "system" | "developer" => {
                             ids.push(im_s);
                             ids.extend(self.encode_plain("system\n")?);
-                            ids.extend(self.encode_plain(&msg.content)?);
+                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
                             ids.push(im_e);
                             ids.extend(&nl);
                         }
                         "user" => {
                             ids.push(im_s);
                             ids.extend(self.encode_plain("user\n")?);
-                            ids.extend(self.encode_plain(&msg.content)?);
+                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
                             ids.push(im_e);
                             ids.extend(&nl);
                         }
@@ -486,7 +556,7 @@ impl ChatTokenizer {
                         "tool" => {
                             ids.push(im_s);
                             ids.extend(self.encode_plain("tool\n")?);
-                            ids.extend(self.encode_plain(&msg.content)?);
+                            self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
                             ids.extend(&nl);
                             ids.push(im_e);
                             ids.extend(&nl);
@@ -530,7 +600,7 @@ impl ChatTokenizer {
                     if role == "assistant" && !msg.reasoning.is_empty() {
                         ids.extend(self.encode_plain(&format!("<think>{}</think>", msg.reasoning))?);
                     }
-                    ids.extend(self.encode_plain(&msg.content)?);
+                    self.encode_content_with_images(&msg.content, vcfg, images, &mut ids, &mut spans)?;
                     if !msg.tool_calls.is_empty() {
                         ids.extend(self.encode_plain(&render_qwen_tool_calls(&msg.tool_calls))?);
                     }
@@ -717,7 +787,19 @@ impl ChatTokenizer {
         if ids.is_empty() {
             ids.extend(self.encode_plain(" ")?);
         }
-        Ok((ids, initial_think_close, boundaries))
+        let multimodal = if let (Some(vc), false) = (vcfg, spans.is_empty()) {
+            Some(Arc::new(PromptMultimodal::build(
+                ids.len(),
+                spans,
+                vc.spatial_merge_size,
+                vc.mrope_section,
+                vc.mrope_interleaved,
+                vc.rotary_pairs,
+            )))
+        } else {
+            None
+        };
+        Ok((ids, initial_think_close, boundaries, multimodal))
     }
 }
 
@@ -1382,9 +1464,14 @@ enum EngineMsg {
         id: String,
         prompt: Vec<u32>,
         checkpoints: Vec<usize>,
+        multimodal: Option<Arc<PromptMultimodal>>,
         max_tokens: usize,
         ack: mpsc::SyncSender<Result<CacheLookup, String>>,
         tx: mpsc::Sender<TokenEvent>,
+    },
+    EncodeImages {
+        images: Vec<Vec<u8>>,
+        ack: mpsc::SyncSender<Result<Vec<EncodedImage>, String>>,
     },
     Cancel {
         id: String,
@@ -1486,35 +1573,71 @@ struct TokenEvent {
 }
 
 struct EngineQueue {
-    lock: Mutex<Vec<EngineMsg>>,
+    lock: Mutex<(Vec<EngineMsg>, bool)>,
     cv: Condvar,
 }
 
 impl EngineQueue {
     fn new() -> Self {
         Self {
-            lock: Mutex::new(Vec::new()),
+            lock: Mutex::new((Vec::new(), false)),
             cv: Condvar::new(),
         }
     }
 
+    fn close(&self) {
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        for msg in guard.0.drain(..) {
+            match msg {
+                EngineMsg::Submit { ack, .. } => {
+                    let _ = ack.send(Err("inference engine stopped".to_owned()));
+                }
+                EngineMsg::EncodeImages { ack, .. } => {
+                    let _ = ack.send(Err("inference engine stopped".to_owned()));
+                }
+                EngineMsg::Cancel { .. } | EngineMsg::Shutdown => {}
+            }
+        }
+        self.cv.notify_all();
+    }
+
     fn push(&self, msg: EngineMsg) {
-        let mut q = self.lock.lock().unwrap();
-        q.push(msg);
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1 {
+            match msg {
+                EngineMsg::Submit { ack, .. } => {
+                    let _ = ack.send(Err("inference engine stopped".to_owned()));
+                }
+                EngineMsg::EncodeImages { ack, .. } => {
+                    let _ = ack.send(Err("inference engine stopped".to_owned()));
+                }
+                EngineMsg::Cancel { .. } | EngineMsg::Shutdown => {}
+            }
+            return;
+        }
+        guard.0.push(msg);
         self.cv.notify_one();
     }
 
     fn drain_nonblocking(&self) -> Vec<EngineMsg> {
-        let mut q = self.lock.lock().unwrap();
-        std::mem::take(&mut *q)
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut guard.0)
     }
 
     fn wait_and_drain(&self) -> Vec<EngineMsg> {
-        let mut q = self.lock.lock().unwrap();
-        while q.is_empty() {
-            q = self.cv.wait(q).unwrap();
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.0.is_empty() && !guard.1 {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
-        std::mem::take(&mut *q)
+        std::mem::take(&mut guard.0)
+    }
+}
+
+struct QueueCloseGuard(Arc<EngineQueue>);
+impl Drop for QueueCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -1529,11 +1652,26 @@ struct SharedState {
     draft_active: bool,
     spec_format: Option<String>,
     max_model_len: usize,
+    vision_config: Option<VisionConfig>,
 }
 
 impl SharedState {
     fn next_id(&self) -> u64 {
         self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn encode_images(&self, images: Vec<Vec<u8>>) -> Result<Vec<EncodedImage>, String> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.queue.push(EngineMsg::EncodeImages {
+            images,
+            ack: ack_tx,
+        });
+        ack_rx
+            .recv()
+            .map_err(|_| "inference engine stopped".to_owned())?
     }
 
     fn submit(
@@ -1544,6 +1682,7 @@ impl SharedState {
         stream: bool,
         prompt: Vec<u32>,
         checkpoints: Vec<usize>,
+        multimodal: Option<Arc<PromptMultimodal>>,
         max_tokens: usize,
     ) -> Result<(CacheLookup, mpsc::Receiver<TokenEvent>), String> {
         let prompt_tokens = prompt.len();
@@ -1553,6 +1692,7 @@ impl SharedState {
             id: id.clone(),
             prompt,
             checkpoints,
+            multimodal,
             max_tokens,
             ack: ack_tx,
             tx,
@@ -1641,7 +1781,7 @@ impl Server {
             .map_err(|e| format!("failed to configure listener: {e}"))?;
 
         let (init_tx, init_rx) =
-            mpsc::sync_channel::<Result<(ChatTokenizer, bool, Option<String>, usize), String>>(1);
+            mpsc::sync_channel::<Result<(ChatTokenizer, bool, Option<String>, usize, Option<VisionConfig>), String>>(1);
         let shared_queue = Arc::new(EngineQueue::new());
         let shared_stats = Arc::new(Mutex::new(LiveStats::default()));
         let shared_tokens = Arc::new(AtomicU64::new(0));
@@ -1653,6 +1793,7 @@ impl Server {
         let engine_thread = thread::Builder::new()
             .name("inferrax-engine".into())
             .spawn(move || {
+                let _close_guard = QueueCloseGuard(Arc::clone(&q_thread));
                 // SAFETY: caller upholds checkpoint immutability contract.
                 let init = (|| -> Result<(Checkpoint, Option<DFlash2>, ChatTokenizer), String> {
                     let mut model = unsafe { Checkpoint::open(&cfg_for_thread.model_dir) }?;
@@ -1799,6 +1940,8 @@ impl Server {
                     }
                 };
 
+                let mut vision_encoder = VisionConfig::from_checkpoint(&model).map(VisionEncoder::new);
+                let vision_cfg_public = vision_encoder.as_ref().map(|v| v.config().clone());
                 let mut sched = match sched_res {
                     Ok(s) => {
                         let has_draft = draft.is_some() || builtin_mtp_depth > 0;
@@ -1815,7 +1958,7 @@ impl Server {
                             st.shared_cache_bytes = model.shared_cache_bytes();
                             st.memory = model.memory_stats();
                         }
-                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, resolved_max_len)));
+                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, resolved_max_len, vision_cfg_public)));
                         s
                     }
                     Err(e) => {
@@ -1858,10 +2001,11 @@ impl Server {
                                 id,
                                 prompt,
                                 checkpoints,
+                                multimodal,
                                 max_tokens,
                                 ack,
                                 tx,
-                            } => match sched.submit_with_checkpoints(&id, prompt, max_tokens, &checkpoints) {
+                            } => match sched.submit_multimodal(&id, prompt, max_tokens, &checkpoints, multimodal) {
                                 Ok(lookup) => {
                                     total_requests += 1;
                                     clients.insert(id, tx);
@@ -1872,6 +2016,16 @@ impl Server {
                                     let _ = ack.send(Err(e));
                                 }
                             },
+                            EngineMsg::EncodeImages { images, ack } => {
+                                let res = match vision_encoder.as_mut() {
+                                    Some(ve) => images
+                                        .iter()
+                                        .map(|raw| ve.encode_bytes(&model, raw))
+                                        .collect::<Result<Vec<_>, _>>(),
+                                    None => Err("loaded checkpoint does not have a vision encoder".into()),
+                                };
+                                let _ = ack.send(res);
+                            }
                             EngineMsg::Cancel { id } => {
                                 clients.remove(&id);
                                 let _ = sched.cancel(&id);
@@ -1966,7 +2120,7 @@ impl Server {
             })
             .map_err(|e| format!("failed to spawn engine thread: {e}"))?;
 
-        let (tokenizer, draft_active, spec_format, max_model_len) = init_rx
+        let (tokenizer, draft_active, spec_format, max_model_len, vision_config) = init_rx
             .recv()
             .map_err(|_| "engine thread exited during startup".to_owned())??;
 
@@ -1986,6 +2140,7 @@ impl Server {
             draft_active,
             spec_format,
             max_model_len,
+            vision_config,
         });
 
         Ok(Self {
@@ -2313,21 +2468,41 @@ fn model_card_json(state: &SharedState, id: &str) -> Value {
         state.tokenizer.kind,
         TemplateKind::Qwen4 | TemplateKind::Mistral
     );
-    build_model_card(
+    build_model_card_with_vision(
         id,
         state.created_unix,
         state.max_model_len,
         supports_thinking,
         &state.config.default_thinking,
+        state.vision_config.is_some(),
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_model_card(
     id: &str,
     created_unix: u64,
     max_model_len: usize,
     supports_thinking: bool,
     default_thinking: &str,
+) -> Value {
+    build_model_card_with_vision(
+        id,
+        created_unix,
+        max_model_len,
+        supports_thinking,
+        default_thinking,
+        false,
+    )
+}
+
+fn build_model_card_with_vision(
+    id: &str,
+    created_unix: u64,
+    max_model_len: usize,
+    supports_thinking: bool,
+    default_thinking: &str,
+    supports_vision: bool,
 ) -> Value {
     let efforts = ["off", "low", "medium", "high", "xhigh"];
     let valid_efforts = ["low", "medium", "high", "xhigh"];
@@ -2361,17 +2536,17 @@ fn build_model_card(
         "loaded_context_length": max_model_len,
         "supports_reasoning": supports_thinking,
         "supports_thinking_type": if supports_thinking { "both" } else { "no" },
-        "vision": false,
-        "multimodal": false,
-        "input_modalities": ["text"],
+        "vision": supports_vision,
+        "multimodal": supports_vision,
+        "input_modalities": if supports_vision { json!(["text", "image"]) } else { json!(["text"]) },
         "output_modalities": ["text"],
         "capabilities": {
             "reasoning": supports_thinking,
             "reasoning_effort": supports_thinking,
             "thinking": supports_thinking,
-            "vision": false,
-            "image": false,
-            "multimodal": false,
+            "vision": supports_vision,
+            "image": supports_vision,
+            "multimodal": supports_vision,
             "tool_use": true,
             "function_calling": true,
             "trained_for_tool_use": true,
@@ -2471,6 +2646,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     "model": state.config.model_name,
                     "template": template,
                     "thinking": state.config.default_thinking,
+                    "vision": state.vision_config.is_some(),
                     "max_model_len": state.max_model_len,
                     "concurrency": state.config.max_sequences,
                     "token_budget": state.config.token_budget,
@@ -2568,10 +2744,73 @@ fn push_multimodal_placeholder(out: &mut String, after_placeholder: &mut bool, p
     *after_placeholder = true;
 }
 
+fn extract_image_input_from_block(obj: &Map<String, Value>) -> Result<ImageInput, String> {
+    // Anthropic format: {"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}
+    if let Some(src) = obj.get("source").and_then(Value::as_object) {
+        let src_ty = src.get("type").and_then(Value::as_str).unwrap_or("");
+        if src_ty == "base64" {
+            let data = src
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or("Anthropic image source missing 'data'")?;
+            return Ok(ImageInput::Base64(data.to_owned()));
+        }
+        if let Some(url) = src.get("url").and_then(Value::as_str) {
+            return parse_image_url(url);
+        }
+    }
+    // OpenAI Chat Completions format: {"type":"image_url","image_url":{"url":"..."}} or string
+    if let Some(iu) = obj.get("image_url") {
+        let url = iu
+            .as_str()
+            .or_else(|| iu.get("url").and_then(Value::as_str))
+            .ok_or("image_url block missing 'url'")?;
+        return parse_image_url(url);
+    }
+    // Direct url or base64 field
+    if let Some(url) = obj.get("url").and_then(Value::as_str) {
+        return parse_image_url(url);
+    }
+    if let Some(b64) = obj
+        .get("data")
+        .or_else(|| obj.get("image_base64"))
+        .or_else(|| obj.get("image"))
+        .and_then(Value::as_str)
+    {
+        if b64.starts_with("data:") || b64.starts_with("file://") || b64.starts_with("http://") || b64.starts_with("https://") {
+            return parse_image_url(b64);
+        }
+        return Ok(ImageInput::Base64(b64.to_owned()));
+    }
+    Err("image block missing recognizable base64 data or data:/file:// URL".into())
+}
+
+fn parse_image_url(url: &str) -> Result<ImageInput, String> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("data:") {
+        Ok(ImageInput::DataUrl(trimmed.to_owned()))
+    } else if trimmed.starts_with("file://") || trimmed.starts_with('/') {
+        Ok(ImageInput::FilePath(trimmed.to_owned()))
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Err("remote http(s) image URLs are not fetched by inferrax; send a base64 data:image/... URL or local file:// path".into())
+    } else {
+        Ok(ImageInput::Base64(trimmed.to_owned()))
+    }
+}
+
 fn extract_text_content(val: Option<&Value>) -> String {
+    let mut unused = Vec::new();
+    extract_content_parts(val, false, &mut unused).unwrap_or_default()
+}
+
+fn extract_content_parts(
+    val: Option<&Value>,
+    allow_images: bool,
+    raw_images: &mut Vec<Vec<u8>>,
+) -> Result<String, String> {
     match val {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
         Some(Value::Array(arr)) => {
             let mut out = String::new();
             let mut after_placeholder = false;
@@ -2591,11 +2830,20 @@ fn extract_text_content(val: Option<&Value>) -> String {
                             }
                         }
                         "image_url" | "image" | "input_image" | "image_base64" => {
-                            push_multimodal_placeholder(
-                                &mut out,
-                                &mut after_placeholder,
-                                "[image omitted: inferrax is running in text-only mode]",
-                            );
+                            if allow_images {
+                                let input = extract_image_input_from_block(obj)?;
+                                let bytes = input.load_bytes()?;
+                                let idx = raw_images.len();
+                                raw_images.push(bytes);
+                                out.push_str(&format!("\u{E000}IMG_{idx}\u{E001}"));
+                                after_placeholder = false;
+                            } else {
+                                push_multimodal_placeholder(
+                                    &mut out,
+                                    &mut after_placeholder,
+                                    "[image omitted: inferrax is running in text-only mode]",
+                                );
+                            }
                         }
                         "input_audio" | "audio" => {
                             push_multimodal_placeholder(
@@ -2630,9 +2878,9 @@ fn extract_text_content(val: Option<&Value>) -> String {
                     }
                 }
             }
-            out
+            Ok(out)
         }
-        Some(other) => other.to_string(),
+        Some(other) => Ok(other.to_string()),
     }
 }
 
@@ -2725,7 +2973,15 @@ fn parse_anthropic_tools(val: Option<&Value>) -> Vec<ToolSpec> {
     tools
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_openai_messages(body: &Value) -> Result<Vec<ChatMessage>, String> {
+    parse_openai_messages_with_images(body, false).map(|(m, _)| m)
+}
+
+fn parse_openai_messages_with_images(
+    body: &Value,
+    allow_images: bool,
+) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>), String> {
     let arr = body
         .get("messages")
         .and_then(Value::as_array)
@@ -2734,13 +2990,14 @@ fn parse_openai_messages(body: &Value) -> Result<Vec<ChatMessage>, String> {
         return Err("'messages' must not be empty".into());
     }
     let mut out = Vec::with_capacity(arr.len());
+    let mut raw_images = Vec::new();
     for item in arr {
         let role = item
             .get("role")
             .and_then(Value::as_str)
             .ok_or("message missing 'role'")?
             .to_owned();
-        let content = extract_text_content(item.get("content"));
+        let content = extract_content_parts(item.get("content"), allow_images, &mut raw_images)?;
         let mut reasoning = extract_text_content(
             item.get("reasoning_content")
                 .or_else(|| item.get("reasoning")),
@@ -2778,13 +3035,22 @@ fn parse_openai_messages(body: &Value) -> Result<Vec<ChatMessage>, String> {
             tool_calls,
         });
     }
-    Ok(out)
+    Ok((out, raw_images))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_anthropic_messages(body: &Value) -> Result<Vec<ChatMessage>, String> {
+    parse_anthropic_messages_with_images(body, false).map(|(m, _)| m)
+}
+
+fn parse_anthropic_messages_with_images(
+    body: &Value,
+    allow_images: bool,
+) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>), String> {
     let mut out = Vec::new();
+    let mut raw_images = Vec::new();
     if let Some(sys) = body.get("system") {
-        let text = extract_text_content(Some(sys));
+        let text = extract_content_parts(Some(sys), allow_images, &mut raw_images)?;
         if !text.is_empty() {
             out.push(ChatMessage {
                 role: "system".to_owned(),
@@ -2853,15 +3119,29 @@ fn parse_anthropic_messages(body: &Value) -> Result<Vec<ChatMessage>, String> {
                             }
                         }
                         "tool_result" => {
-                            let content = extract_text_content(blk.get("content"));
+                            let content = extract_content_parts(
+                                blk.get("content"),
+                                allow_images,
+                                &mut raw_images,
+                            )?;
                             tool_results.push(content);
                         }
                         "image" | "image_url" | "input_image" | "image_base64" => {
-                            push_multimodal_placeholder(
-                                &mut text_buf,
-                                &mut after_placeholder,
-                                "[image omitted: inferrax is running in text-only mode]",
-                            );
+                            if allow_images {
+                                let obj = blk.as_object().ok_or("invalid image content block")?;
+                                let input = extract_image_input_from_block(obj)?;
+                                let bytes = input.load_bytes()?;
+                                let idx = raw_images.len();
+                                raw_images.push(bytes);
+                                text_buf.push_str(&format!("\u{E000}IMG_{idx}\u{E001}"));
+                                after_placeholder = false;
+                            } else {
+                                push_multimodal_placeholder(
+                                    &mut text_buf,
+                                    &mut after_placeholder,
+                                    "[image omitted: inferrax is running in text-only mode]",
+                                );
+                            }
                         }
                         "audio" | "input_audio" => {
                             push_multimodal_placeholder(
@@ -2931,7 +3211,7 @@ fn parse_anthropic_messages(body: &Value) -> Result<Vec<ChatMessage>, String> {
             }
         }
     }
-    Ok(out)
+    Ok((out, raw_images))
 }
 
 fn normalize_effort(eff: &str) -> Option<&'static str> {
@@ -3153,8 +3433,16 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
             return;
         }
     };
-    let messages = match parse_openai_messages(&val) {
+    let allow_images = state.vision_config.is_some();
+    let (messages, raw_images) = match parse_openai_messages_with_images(&val, allow_images) {
         Ok(m) => m,
+        Err(e) => {
+            openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+            return;
+        }
+    };
+    let encoded_images = match state.encode_images(raw_images) {
+        Ok(imgs) => imgs,
         Err(e) => {
             openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
             return;
@@ -3167,14 +3455,22 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         response_format: parse_response_format(val.get("response_format")),
         parallel_tool_calls: val.get("parallel_tool_calls").and_then(Value::as_bool),
     };
-    let (prompt_ids, initial_think_close, checkpoints) =
-        match state.tokenizer.render_chat(&messages, &tools, effort, &opts) {
-            Ok(v) => v,
-            Err(e) => {
-                openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
-                return;
-            }
-        };
+    let (prompt_ids, initial_think_close, checkpoints, multimodal) = match state
+        .tokenizer
+        .render_chat_multimodal(
+            &messages,
+            &tools,
+            effort,
+            &opts,
+            state.vision_config.as_ref(),
+            &encoded_images,
+        ) {
+        Ok(v) => v,
+        Err(e) => {
+            openai_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+            return;
+        }
+    };
     let model = val
         .get("model")
         .and_then(Value::as_str)
@@ -3206,6 +3502,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body: &[u8], state: &SharedState) 
         do_stream,
         prompt_ids,
         checkpoints,
+        multimodal,
         max_tokens,
     ) {
         Ok(v) => v,
@@ -3625,6 +3922,7 @@ fn handle_openai_completions(stream: &mut TcpStream, body: &[u8], state: &Shared
         do_stream,
         prompt_ids,
         Vec::new(),
+        None,
         max_tokens,
     ) {
         Ok(v) => v,
@@ -3838,12 +4136,45 @@ fn handle_anthropic_count_tokens(stream: &mut TcpStream, body: &[u8], state: &Sh
             return;
         }
     };
-    let messages = match parse_anthropic_messages(&val) {
+    let allow_images = state.vision_config.is_some();
+    let (messages, raw_images) = match parse_anthropic_messages_with_images(&val, allow_images) {
         Ok(m) => m,
         Err(e) => {
             anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);
             return;
         }
+    };
+    let stub_images: Vec<EncodedImage> = if let Some(vc) = state.vision_config.as_ref() {
+        let mut stubs = Vec::with_capacity(raw_images.len());
+        for raw in &raw_images {
+            let (_, sw, sh) = match decode_and_resize_rgb(raw, 0, 0) {
+                Ok(v) => v,
+                Err(e) => {
+                    anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+                    return;
+                }
+            };
+            let (th, tw) = match smart_resize(sh, sw, vc.factor(), vc.min_pixels, vc.max_pixels) {
+                Ok(v) => v,
+                Err(e) => {
+                    anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+                    return;
+                }
+            };
+            let gh = (th as usize) / vc.patch_size;
+            let gw = (tw as usize) / vc.patch_size;
+            let n_tokens = (gh / vc.spatial_merge_size) * (gw / vc.spatial_merge_size);
+            stubs.push(EncodedImage {
+                hash: 0,
+                grid_thw: [1, gh as u32, gw as u32],
+                n_tokens,
+                out_hidden: vc.out_hidden_size,
+                embeds: Arc::new(Vec::new()),
+            });
+        }
+        stubs
+    } else {
+        Vec::new()
     };
     let tools = parse_anthropic_tools(val.get("tools"));
     let effort = resolve_anthropic_effort(&val, &state.config.default_thinking);
@@ -3852,8 +4183,15 @@ fn handle_anthropic_count_tokens(stream: &mut TcpStream, body: &[u8], state: &Sh
         response_format: ResponseFormat::Text,
         parallel_tool_calls: None,
     };
-    match state.tokenizer.render_chat(&messages, &tools, effort, &opts) {
-        Ok((ids, _, _)) => write_json_response(stream, 200, "OK", &json!({"input_tokens": ids.len()})),
+    match state.tokenizer.render_chat_multimodal(
+        &messages,
+        &tools,
+        effort,
+        &opts,
+        state.vision_config.as_ref(),
+        &stub_images,
+    ) {
+        Ok((ids, _, _, _)) => write_json_response(stream, 200, "OK", &json!({"input_tokens": ids.len()})),
         Err(e) => anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e),
     }
 }
@@ -4050,8 +4388,16 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
             return;
         }
     };
-    let messages = match parse_anthropic_messages(&val) {
+    let allow_images = state.vision_config.is_some();
+    let (messages, raw_images) = match parse_anthropic_messages_with_images(&val, allow_images) {
         Ok(m) => m,
+        Err(e) => {
+            anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+            return;
+        }
+    };
+    let encoded_images = match state.encode_images(raw_images) {
+        Ok(imgs) => imgs,
         Err(e) => {
             anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);
             return;
@@ -4070,14 +4416,22 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
     };
     let has_cache_control = anthropic_has_cache_control(&val);
     let cache_enabled = state.config.prefix_cache_entries > 0;
-    let (prompt_ids, initial_think_close, checkpoints) =
-        match state.tokenizer.render_chat(&messages, &tools, effort, &opts) {
-            Ok(v) => v,
-            Err(e) => {
-                anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);
-                return;
-            }
-        };
+    let (prompt_ids, initial_think_close, checkpoints, multimodal) = match state
+        .tokenizer
+        .render_chat_multimodal(
+            &messages,
+            &tools,
+            effort,
+            &opts,
+            state.vision_config.as_ref(),
+            &encoded_images,
+        ) {
+        Ok(v) => v,
+        Err(e) => {
+            anthropic_error(stream, 400, "Bad Request", "invalid_request_error", &e);
+            return;
+        }
+    };
     let model = val
         .get("model")
         .and_then(Value::as_str)
@@ -4103,6 +4457,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body: &[u8], state: &Shared
         do_stream,
         prompt_ids,
         checkpoints,
+        multimodal,
         max_tokens,
     ) {
         Ok(v) => v,
@@ -4648,5 +5003,53 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(anth_mm[0].content, oai_mm);
+    }
+
+    #[test]
+    fn multimodal_image_extraction_and_vision_card() {
+        let card = build_model_card_with_vision("qwen4", 0, 32768, true, "high", true);
+        assert_eq!(card["vision"], json!(true));
+        assert_eq!(card["multimodal"], json!(true));
+        assert_eq!(card["input_modalities"], json!(["text", "image"]));
+        assert_eq!(card["capabilities"]["vision"], json!(true));
+        assert_eq!(card["capabilities"]["image"], json!(true));
+
+        let oai = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,SGVsbG8="}},
+                    {"type": "text", "text": "What is this?"}
+                ]
+            }]
+        });
+        let (msgs, imgs) = parse_openai_messages_with_images(&oai, true).unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0], b"Hello");
+        assert!(msgs[0].content.contains("\u{E000}IMG_0\u{E001}"));
+        assert!(msgs[0].content.contains("What is this?"));
+
+        let anth = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "V29ybGQ="}},
+                    {"type": "text", "text": "Describe."}
+                ]
+            }]
+        });
+        let (amsgs, aimgs) = parse_anthropic_messages_with_images(&anth, true).unwrap();
+        assert_eq!(aimgs.len(), 1);
+        assert_eq!(aimgs[0], b"World");
+        assert!(amsgs[0].content.contains("\u{E000}IMG_0\u{E001}"));
+
+        // Remote http(s) URLs return a clear validation error.
+        let remote = json!({
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]
+            }]
+        });
+        assert!(parse_openai_messages_with_images(&remote, true).unwrap_err().contains("remote http(s)"));
     }
 }

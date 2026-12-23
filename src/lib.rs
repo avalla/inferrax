@@ -14,6 +14,7 @@ mod qwen4;
 pub mod scheduler;
 pub mod server;
 pub mod ui;
+pub mod vision;
 pub use checkpoint::Checkpoint;
 pub use decoder::{Decoder, greedy_token};
 pub use dflash2::{DFlash2, DFlash2Stats};

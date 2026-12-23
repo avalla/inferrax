@@ -3447,7 +3447,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     [enc dispatchThreadgroups:MTLSizeMake(cfg->heads, prep_rows, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-                    PrefillGqaParams gp = {1u, cfg->heads, cfg->dim, m, slab_pos, 0u, 0u, 8u, cfg->eps, 0.0f, 0.0f};
+                    PrefillGqaParams gp = {1u, cfg->heads, cfg->dim, m, slab_pos, 0u, 0u, 8u, cfg->eps, 0.0f, 0.0f, 0};
                     [enc setComputePipelineState:a->pso_mqa_dense_nax];
                     [enc setBytes:&gp length:sizeof(gp) atIndex:0];
                     [enc setBuffer:mem offset:0 atIndex:1];

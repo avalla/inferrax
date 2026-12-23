@@ -63,7 +63,7 @@ impl Block {
                 (names, Shape {
                     nk: nk as u32, heads: nv as u32, dk: dk as u32, dv: dv as u32,
                     conv: config.kernel as u32, gate: u32::from(config.sigmoid_gate),
-                    rotary: 0, pos: 0, eps: config.eps, theta: 1., offset: 0.,
+                    rotary: 0, pos: 0, eps: config.eps, theta: 1., offset: 0., rope_delta: 0,
                 }, QsaShape::default())
             }
             Attention::Full { config, .. } => {
@@ -93,7 +93,7 @@ impl Block {
                 (names, Shape {
                     nk: config.nk as u32, heads: config.nq as u32, dk: config.d as u32, dv: config.d as u32,
                     conv: 0, gate: if c.kv_fp16() { 2 } else { 1 }, rotary: config.rotary as u32, pos: 0,
-                    eps: config.eps, theta: config.theta, offset: 0.,
+                    eps: config.eps, theta: config.theta, offset: 0., rope_delta: 0,
                 }, qsa)
             }
             Attention::Resident(_) => return Err("attention already initialized".into()),

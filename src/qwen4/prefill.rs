@@ -14,6 +14,7 @@ use crate::linear::prefill::{
     PREFILL_MAX_SLOTS, PREFILL_OUTER_MAX, PrefillFinalDesc, PrefillMoeDesc, PrefillMoeTile,
     PrefillMoeWave, PrefillPleDesc, PrefillPreMoeDesc,
 };
+use crate::vision::PromptMultimodal;
 use std::ptr;
 use std::rc::Rc;
 
@@ -99,6 +100,7 @@ impl Qwen4 {
         start: usize,
         capture_layers: Option<&[usize]>,
         _emit: bool,
+        mm: Option<&PromptMultimodal>,
     ) -> Result<Option<PrefillOut>, String> {
         let prof = std::env::var_os("EMLX_PREFILL_PROF").is_some();
         let skip = |why: &str| {
@@ -243,8 +245,9 @@ impl Qwen4 {
             res_host.clear();
             res_host.reserve(p * STREAMS * width);
             let mut tmp_emb = std::mem::take(&mut self.embed_buf);
-            for &tok in slab_tokens {
-                if let Err(e) = self.embed_into(c, tok, &mut tmp_emb) {
+            let slab_start = start + slab_off;
+            for (j, &tok) in slab_tokens.iter().enumerate() {
+                if let Err(e) = self.embed_into_at(c, tok, slab_start + j, mm, &mut tmp_emb) {
                     self.embed_buf = tmp_emb;
                     poison_all(&mut self.layers);
                     return Err(e);
@@ -252,6 +255,10 @@ impl Qwen4 {
                 res_host.extend_from_slice(&tmp_emb);
             }
             self.embed_buf = tmp_emb;
+            let slab_mrope: Option<(Vec<u32>, [u64; 2])> = mm.and_then(|m| {
+                m.chunk_needs_mrope(slab_start, p)
+                    .then(|| (m.chunk_mrope_flat(slab_start, p), m.axis_bits))
+            });
 
             if let Err(e) = gpu.prefill_begin(&res_host, p, width) {
                 poison_all(&mut self.layers);
@@ -344,6 +351,33 @@ impl Qwen4 {
                     let w_buf = state.weights_buf_ptr();
                     let qsa = state.qsa_val();
                     let (qsa_raw_state, qsa_block_state) = state.qsa_ptrs_mut();
+                    let qsa_blk_mrope: Vec<u32> = if shape.conv == 0 && qsa.block_topk > 0 && slab_mrope.is_some() {
+                        let r = qsa.compress_ratio as usize;
+                        let b0 = slab_start / r;
+                        let b1 = (slab_start + p) / r;
+                        let m = mm.unwrap();
+                        let mut v = Vec::with_capacity(b1.saturating_sub(b0) * 3);
+                        for b in b0..b1 {
+                            v.extend_from_slice(&m.mrope_at(b * r));
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    let (mp_ptr, qbm_ptr, mp_lo, mp_hi) = if shape.conv == 0 {
+                        if let Some((mp_vec, bits)) = slab_mrope.as_ref() {
+                            (
+                                mp_vec.as_ptr(),
+                                if qsa_blk_mrope.is_empty() { ptr::null() } else { qsa_blk_mrope.as_ptr() },
+                                bits[0],
+                                bits[1],
+                            )
+                        } else {
+                            (ptr::null(), ptr::null(), 0, 0)
+                        }
+                    } else {
+                        (ptr::null(), ptr::null(), 0, 0)
+                    };
                     let pre_desc = PrefillPreMoeDesc {
                         attn_state: state.memory_ptr_mut(),
                         qk_slot: state.qk_slot_ptr_mut(),
@@ -366,6 +400,10 @@ impl Qwen4 {
                         qsa,
                         qsa_raw_state,
                         qsa_block_state,
+                        mrope_pos: mp_ptr,
+                        qsa_blk_mrope_pos: qbm_ptr,
+                        mrope_axis_lo: mp_lo,
+                        mrope_axis_hi: mp_hi,
                     };
                     let cap_slice = (cap_local_len > 0).then_some(&mut cap_scratch[..cap_local_len as usize * width]);
                     let tp0 = prof.then(std::time::Instant::now);
@@ -604,6 +642,13 @@ impl Qwen4 {
             }
 
             slab_off += p;
+        }
+        if let Some(m) = mm {
+            if !m.is_empty() {
+                let end = start + tokens.len();
+                let next_p = m.mrope_at(end)[0] as i64;
+                self.set_rope_delta((next_p - end as i64) as i32);
+            }
         }
         if prof {
             let tot = t_emb + t_pre_delta + t_pre_gqa + t_exp + t_moe + t_fin;

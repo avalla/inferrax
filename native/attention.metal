@@ -3,7 +3,18 @@
 struct AttentionShape {
     uint nk, heads, dk, dv, conv, gate, rotary, pos;
     float eps, theta, offset;
+    int rope_delta;
 };
+
+struct MropeParams {
+    ulong axis_lo;
+    ulong axis_hi;
+};
+
+inline uint mrope_axis(MropeParams mp, uint i) {
+    return (i < 32u) ? uint((mp.axis_lo >> (2u * i)) & 3u)
+                     : uint((mp.axis_hi >> (2u * (i - 32u))) & 3u);
+}
 
 inline float logistic(float x) { return 1.0f / (1.0f + exp(-x)); }
 
@@ -1097,11 +1108,75 @@ kernel void gqa_prepare(constant AttentionShape &s [[buffer(0)]], device float *
     if (simd_any(bad) && lane == 0) attention_error(invalid, window.first + pos.y);
     float scale = rsqrt(simd_sum(sum) / float(s.dk) + s.eps);
     uint pairs = s.rotary / 2;
+    float rope_time = float(int(time) + s.rope_delta);
     // Each lane reads both members of a rotary pair before overwriting either.
     for (uint i = lane; i < pairs; i += 32) {
         float a = src[i] * (scale * (w[i] + s.offset));
         float b = src[i+pairs] * (scale * (w[i+pairs] + s.offset));
-        float angle = float(time) * pow(s.theta, -float(i) / float(pairs));
+        float angle = rope_time * pow(s.theta, -float(i) / float(pairs));
+        float sn = sin(angle), cs = cos(angle);
+        float r0 = a * cs - b * sn;
+        float r1 = b * cs + a * sn;
+        if (!query && kv_fp16) {
+            dst_h[i] = half(r0);
+            dst_h[i+pairs] = half(r1);
+        } else {
+            dst[i] = r0;
+            dst[i+pairs] = r1;
+        }
+    }
+    for (uint i = s.rotary + lane; i < s.dk; i += 32) {
+        float rv = src[i] * (scale * (w[i] + s.offset));
+        if (!query && kv_fp16) dst_h[i] = half(rv);
+        else dst[i] = rv;
+    }
+    if (!query) {
+        if (kv_fp16) {
+            for (uint i = lane; i < s.dk; i += 32) dst_h[width+i] = half(v[start+i]);
+        } else {
+            for (uint i = lane; i < s.dk; i += 32) dst[width+i] = v[start+i];
+        }
+    }
+}
+
+kernel void gqa_prepare_mrope(constant AttentionShape &s [[buffer(0)]], device float *kv [[buffer(1)]],
+                              device const float *norm [[buffer(2)]], device float *q [[buffer(3)]],
+                              device const float *k [[buffer(4)]], device const float *v [[buffer(5)]],
+                              device const uint *stop [[buffer(9)]],
+                              constant AttentionWindow &window [[buffer(10)]],
+                              device atomic_uint *invalid [[buffer(11)]],
+                              device const uint *mrope_pos [[buffer(12)]],
+                              constant MropeParams &mp [[buffer(13)]],
+                              uint2 pos [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (*stop) return;
+    uint h = pos.x, time = s.pos + pos.y;
+    bool query = h < s.heads;
+    bool kv_fp16 = (s.gate == 2u);
+    uint start = query ? h * 2 * s.dk : (h - s.heads) * s.dk;
+    uint width = s.nk * s.dk;
+    q += pos.y * 2 * s.heads * s.dk;
+    k += pos.y * width;
+    v += pos.y * width;
+    device const float *src = query ? q + start : k + start;
+    ulong kv_off = (ulong)2 * width * time + start;
+    device float *dst = query ? q + start : kv + kv_off;
+    device half *dst_h = reinterpret_cast<device half *>(kv) + kv_off;
+    device const float *w = norm + (query ? 0 : s.dk);
+    float sum = 0;
+    bool bad = false;
+    for (uint i = lane; i < s.dk; i += 32) {
+        bad |= !isfinite(src[i]) || !isfinite(query ? src[s.dk + i] : v[start + i]);
+        sum += src[i] * src[i];
+    }
+    if (simd_any(bad) && lane == 0) attention_error(invalid, window.first + pos.y);
+    float scale = rsqrt(simd_sum(sum) / float(s.dk) + s.eps);
+    uint pairs = s.rotary / 2;
+    device const uint *mp3 = mrope_pos + ulong(pos.y) * 3u;
+    for (uint i = lane; i < pairs; i += 32) {
+        float a = src[i] * (scale * (w[i] + s.offset));
+        float b = src[i+pairs] * (scale * (w[i+pairs] + s.offset));
+        uint ax = mrope_axis(mp, i);
+        float angle = float(mp3[ax]) * pow(s.theta, -float(i) / float(pairs));
         float sn = sin(angle), cs = cos(angle);
         float r0 = a * cs - b * sn;
         float r1 = b * cs + a * sn;
@@ -2355,8 +2430,9 @@ kernel void gqa_all_1(constant AttentionShape &s [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float qsc = tg_qscale, ksc = tg_kscale;
+    float rope_time = float(int(s.pos) + s.rope_delta);
     if (tid < pairs) {
-        float angle = float(s.pos) * pow(s.theta, -float(tid) / float(pairs));
+        float angle = rope_time * pow(s.theta, -float(tid) / float(pairs));
         float sn = sin(angle), cs = cos(angle);
         float qa = tg_q[tid] * (qsc * (norm[tid] + s.offset));
         float qb = tg_q[tid + pairs] * (qsc * (norm[tid + pairs] + s.offset));
@@ -2364,7 +2440,7 @@ kernel void gqa_all_1(constant AttentionShape &s [[buffer(0)]],
         tg_q[tid + pairs] = qb * cs + qa * sn;
     } else if (tid >= pairs && tid < s.rotary) {
         uint idx = tid - pairs;
-        float angle = float(s.pos) * pow(s.theta, -float(idx) / float(pairs));
+        float angle = rope_time * pow(s.theta, -float(idx) / float(pairs));
         float sn = sin(angle), cs = cos(angle);
         float ka = tg_k[idx] * (ksc * (norm[dk + idx] + s.offset));
         float kb = tg_k[idx + pairs] * (ksc * (norm[dk + idx + pairs] + s.offset));
@@ -2568,10 +2644,70 @@ kernel void qsa_prepare_qk(constant AttentionShape &s [[buffer(0)]],
     device const float *qnw = weights + 2u * s.dk;
     uint idx_rotary = min(s.rotary, D);
     uint pairs = idx_rotary / 2u;
+    float rope_time = float(int(time) + s.rope_delta);
     for (uint i = lane; i < pairs; i += 32u) {
         float a = row[i] * (scale * (qnw[i] + s.offset));
         float b = row[i + pairs] * (scale * (qnw[i + pairs] + s.offset));
-        float angle = float(time) * pow(s.theta, -float(i) / float(pairs));
+        float angle = rope_time * pow(s.theta, -float(i) / float(pairs));
+        float sn = sin(angle), cs = cos(angle);
+        row[i] = a * cs - b * sn;
+        row[i + pairs] = b * cs + a * sn;
+    }
+    for (uint i = idx_rotary + lane; i < D; i += 32u) {
+        row[i] = row[i] * (scale * (qnw[i] + s.offset));
+    }
+}
+
+kernel void qsa_prepare_qk_mrope(constant AttentionShape &s [[buffer(0)]],
+                                 constant QsaShape &qsa [[buffer(1)]],
+                                 constant QsaRunParams &p [[buffer(2)]],
+                                 device const float *weights [[buffer(3)]],
+                                 device float *qk [[buffer(4)]],
+                                 device half *raw_k_buf [[buffer(5)]],
+                                 device const uint *stop [[buffer(6)]],
+                                 device atomic_uint *invalid [[buffer(7)]],
+                                 device const uint *mrope_pos [[buffer(8)]],
+                                 constant MropeParams &mp [[buffer(9)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    if (*stop) return;
+    uint h = group.x;
+    uint t = group.y;
+    if (h > qsa.n_heads || t >= p.span) return;
+    uint D = qsa.head_dim;
+    uint time = p.pos0 + t;
+    device float *row = qk + (ulong(t) * (qsa.n_heads + 1u) + h) * D;
+
+    if (h == qsa.n_heads) {
+        device half *dst = raw_k_buf + ulong(time) * D;
+        bool bad = false;
+        for (uint i = lane; i < D; i += 32u) {
+            float v = row[i];
+            bad |= !isfinite(v);
+            dst[i] = half(v);
+        }
+        if (simd_any(bad) && lane == 0) attention_error(invalid, p.tok_first + t);
+        return;
+    }
+
+    float ss = 0.0f;
+    bool bad = false;
+    for (uint i = lane; i < D; i += 32u) {
+        float v = row[i];
+        bad |= !isfinite(v);
+        ss += v * v;
+    }
+    if (simd_any(bad) && lane == 0) attention_error(invalid, p.tok_first + t);
+    float scale = rsqrt(simd_sum(ss) / float(D) + s.eps);
+    device const float *qnw = weights + 2u * s.dk;
+    uint idx_rotary = min(s.rotary, D);
+    uint pairs = idx_rotary / 2u;
+    device const uint *mp3 = mrope_pos + ulong(t) * 3u;
+    for (uint i = lane; i < pairs; i += 32u) {
+        float a = row[i] * (scale * (qnw[i] + s.offset));
+        float b = row[i + pairs] * (scale * (qnw[i + pairs] + s.offset));
+        uint ax = mrope_axis(mp, i);
+        float angle = float(mp3[ax]) * pow(s.theta, -float(i) / float(pairs));
         float sn = sin(angle), cs = cos(angle);
         row[i] = a * cs - b * sn;
         row[i + pairs] = b * cs + a * sn;
@@ -2618,12 +2754,64 @@ kernel void qsa_pool_blocks(constant AttentionShape &s [[buffer(0)]],
     device const float *knw = weights + 2u * s.dk + D;
     uint idx_rotary = min(s.rotary, D);
     uint pairs = idx_rotary / 2u;
-    float time = float(b * R);
+    float time = float(int(b * R) + s.rope_delta);
     device half *dst = block_k_buf + ulong(b) * D;
     for (uint i = lane; i < pairs; i += 32u) {
         float a = tg_k[i] * (scale * (knw[i] + s.offset));
         float c = tg_k[i + pairs] * (scale * (knw[i + pairs] + s.offset));
         float angle = time * pow(s.theta, -float(i) / float(pairs));
+        float sn = sin(angle), cs = cos(angle);
+        dst[i] = half(a * cs - c * sn);
+        dst[i + pairs] = half(c * cs + a * sn);
+    }
+    for (uint i = idx_rotary + lane; i < D; i += 32u) {
+        dst[i] = half(tg_k[i] * (scale * (knw[i] + s.offset)));
+    }
+}
+
+kernel void qsa_pool_blocks_mrope(constant AttentionShape &s [[buffer(0)]],
+                                  constant QsaShape &qsa [[buffer(1)]],
+                                  constant QsaRunParams &p [[buffer(2)]],
+                                  device const float *weights [[buffer(3)]],
+                                  device const half *raw_k_buf [[buffer(4)]],
+                                  device half *block_k_buf [[buffer(5)]],
+                                  device const uint *stop [[buffer(6)]],
+                                  device const uint *blk_mrope_pos [[buffer(7)]],
+                                  constant MropeParams &mp [[buffer(8)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    if (*stop) return;
+    uint R = qsa.compress_ratio;
+    uint b_start = p.pos0 / R;
+    uint b_end = (p.pos0 + p.span) / R;
+    uint b = b_start + group;
+    if (b >= b_end) return;
+
+    uint D = qsa.head_dim;
+    threadgroup float tg_k[256];
+    float inv_r = 1.0f / float(R);
+    float ss = 0.0f;
+    for (uint i = lane; i < D; i += 32u) {
+        float acc = 0.0f;
+        for (uint r = 0; r < R; ++r) {
+            acc += float(raw_k_buf[ulong(b * R + r) * D + i]);
+        }
+        float v = acc * inv_r;
+        tg_k[i] = v;
+        ss += v * v;
+    }
+    float scale = rsqrt(simd_sum(ss) / float(D) + s.eps);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    device const float *knw = weights + 2u * s.dk + D;
+    uint idx_rotary = min(s.rotary, D);
+    uint pairs = idx_rotary / 2u;
+    device const uint *mp3 = blk_mrope_pos + ulong(group) * 3u;
+    device half *dst = block_k_buf + ulong(b) * D;
+    for (uint i = lane; i < pairs; i += 32u) {
+        float a = tg_k[i] * (scale * (knw[i] + s.offset));
+        float c = tg_k[i + pairs] * (scale * (knw[i + pairs] + s.offset));
+        uint ax = mrope_axis(mp, i);
+        float angle = float(mp3[ax]) * pow(s.theta, -float(i) / float(pairs));
         float sn = sin(angle), cs = cos(angle);
         dst[i] = half(a * cs - c * sn);
         dst[i + pairs] = half(c * cs + a * sn);

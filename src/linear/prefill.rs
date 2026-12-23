@@ -57,6 +57,10 @@ pub(crate) struct PrefillPreMoeDesc {
     pub qsa: QsaShape,
     pub qsa_raw_state: *mut *mut c_void,
     pub qsa_block_state: *mut *mut c_void,
+    pub mrope_pos: *const u32,
+    pub qsa_blk_mrope_pos: *const u32,
+    pub mrope_axis_lo: u64,
+    pub mrope_axis_hi: u64,
 }
 
 #[repr(C)]

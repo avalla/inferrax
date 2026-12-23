@@ -19,8 +19,9 @@ fn main() {
     println!("cargo::rerun-if-changed=native/prefill.inc");
     println!("cargo::rerun-if-changed=native/mistral5.inc");
     println!("cargo::rerun-if-changed=native/qwen35.inc");
+    println!("cargo::rerun-if-changed=native/vision.metal");
     ar.arg("rcs").arg(out.join("libemlx_metal.a"));
-    for name in ["moe", "linear"] {
+    for name in ["moe", "linear", "vision"] {
         let object = out.join(format!("{name}.o"));
         let source = format!("native/{name}.m");
         println!("cargo::rerun-if-changed={source}");
@@ -40,5 +41,7 @@ fn main() {
     println!("cargo::rustc-link-lib=static=emlx_metal");
     println!("cargo::rustc-link-lib=framework=Foundation");
     println!("cargo::rustc-link-lib=framework=Metal");
+    println!("cargo::rustc-link-lib=framework=CoreGraphics");
+    println!("cargo::rustc-link-lib=framework=ImageIO");
     println!("cargo::rustc-link-lib=objc");
 }

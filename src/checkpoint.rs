@@ -13,7 +13,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::ops::Range;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -50,6 +50,7 @@ struct AffineLayout {
 
 /// The files in a checkpoint directory must remain unchanged while it is open.
 pub struct Checkpoint {
+    dir: PathBuf,
     pub(crate) config: Value,
     eos: Vec<u32>,
     // Zero-copy Metal wrappers around mmap'd shard ranges; declared BEFORE `shards`
@@ -237,7 +238,7 @@ impl Checkpoint {
             None => &[],
         }.iter().map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("invalid eos_token_id"))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { config, eos, entries, entry_index, entry_names, aux_buffers: RefCell::new(HashMap::new()),
+        Ok(Self { dir: dir.to_path_buf(), config, eos, entries, entry_index, entry_names, aux_buffers: RefCell::new(HashMap::new()),
             qwen4_template: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
             shards, sources, experts: None, prism, gpu: OnceCell::new(),
@@ -506,6 +507,15 @@ impl Checkpoint {
 
     pub fn shape(&self, name: &str) -> Result<&[usize], String> {
         Ok(&self.entry(name)?.shape)
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(crate) fn raw_tensor(&self, name: &str) -> Result<(Dtype, &[usize], &[u8]), String> {
+        let t = self.entry(name)?;
+        Ok((t.dtype, &t.shape, self.data(t)))
     }
 
     pub(crate) fn values(&self, name: &str) -> Result<Vec<f32>, String> {

@@ -18,6 +18,7 @@ struct PrefillMoeParams {
 struct PrefillGqaParams {
     uint nk, heads, dk, span, pos, gate, rotary, pad;
     float eps, theta, offset;
+    int rope_delta;
 };
 
 struct PrefillCastParams {
@@ -1024,10 +1025,87 @@ kernel void prefill_gqa_prepare(constant PrefillGqaParams &s [[buffer(0)]],
     float scale = rsqrt(simd_sum(sum) / float(s.dk) + s.eps);
     bool write_f32 = query || (s.gate != 2u);
     uint pairs = s.rotary / 2u;
+    float rope_time = float(int(time) + s.rope_delta);
     for (uint i = lane; i < pairs; i += 32u) {
         float a = src[i] * (scale * (w[i] + s.offset));
         float b = src[i + pairs] * (scale * (w[i + pairs] + s.offset));
-        float angle = float(time) * pow(s.theta, -float(i) / float(pairs));
+        float angle = rope_time * pow(s.theta, -float(i) / float(pairs));
+        float sn = sin(angle), cs = cos(angle);
+        float r0 = a * cs - b * sn;
+        float r1 = b * cs + a * sn;
+        if (write_f32) {
+            dst[i] = r0;
+            dst[i + pairs] = r1;
+        }
+        dst_h[i] = half(r0);
+        dst_h[i + pairs] = half(r1);
+    }
+    for (uint i = s.rotary + lane; i < s.dk; i += 32u) {
+        float rv = src[i] * (scale * (w[i] + s.offset));
+        if (write_f32) dst[i] = rv;
+        dst_h[i] = half(rv);
+    }
+    if (!query) {
+        for (uint i = lane; i < s.dk; i += 32u) {
+            float vv = v[start + i];
+            if (write_f32) dst[width + i] = vv;
+            dst_h[width + i] = half(vv);
+        }
+    }
+}
+
+kernel void prefill_gqa_prepare_mrope(constant PrefillGqaParams &s [[buffer(0)]],
+                                      device float *kv [[buffer(1)]],
+                                      device const float *norm [[buffer(2)]],
+                                      device float *q [[buffer(3)]],
+                                      device const float *k [[buffer(4)]],
+                                      device const float *v [[buffer(5)]],
+                                      device atomic_uint *invalid [[buffer(6)]],
+                                      device half *kv_h [[buffer(7)]],
+                                      device half *q_h [[buffer(8)]],
+                                      device const uint *mrope_pos [[buffer(9)]],
+                                      constant MropeParams &mp [[buffer(10)]],
+                                      uint2 pos [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    uint h = pos.x;
+    uint tok = pos.y;
+    bool query = h < s.heads;
+    uint q_grp = s.pad;
+    if (tok >= s.span) {
+        if (query) {
+            ulong qh_row = prefill_qh_row_index(tok, h, s.heads, s.dk, q_grp);
+            for (uint i = lane; i < s.dk; i += 32u) q_h[qh_row + i] = half(0.0f);
+        }
+        return;
+    }
+    uint time = s.pos + tok;
+    uint start = query ? h * 2u * s.dk : (h - s.heads) * s.dk;
+    uint width = s.nk * s.dk;
+    q += ulong(tok) * 2u * s.heads * s.dk;
+    k += ulong(tok) * width;
+    v += ulong(tok) * width;
+    device const float *src = query ? (q + start) : (k + start);
+    device float *dst = query ? (q + start) : (kv + ulong(2u * width) * time + start);
+    device half *dst_h = query
+        ? (q_h + prefill_qh_row_index(tok, h, s.heads, s.dk, q_grp))
+        : (kv_h + ulong(2u * width) * time + start);
+    device const float *w = norm + (query ? 0u : s.dk);
+    float sum = 0.0f;
+    bool bad = false;
+    for (uint i = lane; i < s.dk; i += 32u) {
+        bad |= !isfinite(src[i]) || !isfinite(query ? src[s.dk + i] : v[start + i]);
+        sum += src[i] * src[i];
+    }
+    if (simd_any(bad) && lane == 0) atomic_fetch_or_explicit(invalid, 1u, memory_order_relaxed);
+    float scale = rsqrt(simd_sum(sum) / float(s.dk) + s.eps);
+    bool write_f32 = query || (s.gate != 2u);
+    uint pairs = s.rotary / 2u;
+    device const uint *mp3 = mrope_pos + ulong(tok) * 3u;
+    for (uint i = lane; i < pairs; i += 32u) {
+        float a = src[i] * (scale * (w[i] + s.offset));
+        float b = src[i + pairs] * (scale * (w[i + pairs] + s.offset));
+        uint ax = mrope_axis(mp, i);
+        float angle = float(mp3[ax]) * pow(s.theta, -float(i) / float(pairs));
         float sn = sin(angle), cs = cos(angle);
         float r0 = a * cs - b * sn;
         float r1 = b * cs + a * sn;

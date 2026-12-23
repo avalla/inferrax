@@ -26,6 +26,14 @@ pub(crate) struct Shape {
     pub eps: f32,
     pub theta: f32,
     pub offset: f32,
+    pub rope_delta: i32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MropeChunk<'a> {
+    pub pos: &'a [u32],
+    pub qsa_blk_pos: Option<&'a [u32]>,
+    pub axis_bits: [u64; 2],
 }
 
 #[repr(C)]
@@ -402,6 +410,10 @@ struct AttentionLayer {
     qsa: QsaShape,
     qsa_raw_states: [*mut *mut c_void; 8],
     qsa_block_states: [*mut *mut c_void; 8],
+    mrope_pos: *const u32,
+    qsa_blk_mrope_pos: *const u32,
+    mrope_axis_lo: u64,
+    mrope_axis_hi: u64,
 }
 
 #[repr(C)]
@@ -575,6 +587,12 @@ impl State {
         self.max_pos = max_pos.clamp(1, (u32::MAX as usize) / 2);
     }
 
+    pub(crate) fn set_rope_delta(&mut self, delta: i32) {
+        if self.shape.conv == 0 {
+            self.shape.rope_delta = delta;
+        }
+    }
+
     pub(crate) fn shape_val(&self) -> Shape { self.shape }
     pub(crate) fn qsa_val(&self) -> QsaShape { self.qsa }
     pub(crate) fn qsa_ptrs_mut(&mut self) -> (*mut *mut c_void, *mut *mut c_void) {
@@ -739,6 +757,10 @@ impl State {
             weight_count: self.weights.len(),
             chain: ptr::null(), cache: ptr::null_mut(), capture: ptr::null_mut(), ple: ptr::null(),
             qsa: self.qsa, qsa_raw_states, qsa_block_states,
+            mrope_pos: ptr::null(),
+            qsa_blk_mrope_pos: ptr::null(),
+            mrope_axis_lo: 0,
+            mrope_axis_hi: 0,
         }
     }
 
@@ -747,7 +769,8 @@ impl State {
     /// Bind consecutive layers. Only the prefix through the first
     /// miss advances. Its final post-attention residual is the host fallback.
     pub(crate) fn routed(gpu: &Linear, layers: &mut [Route<'_>], streams: &[&[f32]], pos: usize, eps: f32,
-                         slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>)
+                         slabs: &[*mut c_void], final_spec: Option<FinalSpec<'_>>,
+                         mrope: Option<MropeChunk<'_>>)
         -> Result<(usize, Vec<RoutedInput>, Option<FinalOut>), String>
     {
         if !(1..=MAX_ROUTED_ROWS).contains(&streams.len()) || !(1..=Self::MAX_DEPTH).contains(&layers.len()) || !eps.is_finite() || eps <= 0. {
@@ -991,6 +1014,16 @@ impl State {
                 ple_native.key_proj = kp as *const NativeProjection;
                 ple_native.value_proj = vp as *const NativeProjection;
                 item.ple = ple_native as *const PleLayer;
+            }
+            if item.shape.conv == 0 {
+                if let Some(mc) = mrope {
+                    if sequences == 1 && mc.pos.len() >= span * 3 {
+                        item.mrope_pos = mc.pos.as_ptr();
+                        item.qsa_blk_mrope_pos = mc.qsa_blk_pos.map_or(ptr::null(), |b| b.as_ptr());
+                        item.mrope_axis_lo = mc.axis_bits[0];
+                        item.mrope_axis_hi = mc.axis_bits[1];
+                    }
+                }
             }
             descriptors.push(item);
         }
@@ -1327,7 +1360,7 @@ mod tests {
     fn scalar_chain(conv: u32) -> State {
         State::new(Shape {
             nk: 1, heads: 1, dk: 1, dv: 1, conv, gate: 1, rotary: 0,
-            pos: 0, eps: 1e-6, theta: 10000., offset: 0.,
+            pos: 0, eps: 1e-6, theta: 10000., offset: 0., rope_delta: 0,
         }, vec![1.; if conv == 0 { 2 } else { 6 }]).unwrap()
     }
 
@@ -1348,7 +1381,7 @@ mod tests {
             weights.extend(vec![1.; dv]);
             let mut state = State::new(Shape {
                 nk: 1, heads: 2, dk: 128, dv: dv as u32, conv: conv as u32, gate: 0,
-                rotary: 0, pos: 0, eps: 1e-6, theta: 1., offset: 0.,
+                rotary: 0, pos: 0, eps: 1e-6, theta: 1., offset: 0., rope_delta: 0,
             }, weights).unwrap();
             let encode = |v: Vec<f32>| v.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
             let mut qkv: Vec<_> = (0..256).map(|i| (i as f32 * 0.081).cos()).collect();
@@ -1399,7 +1432,7 @@ mod tests {
             let run = |batch, binding| {
                 let mut state = State::new(Shape {
                     nk: 1, heads: 2, dk: 128, dv: 128, conv, gate: 1, rotary: 0,
-                    pos: 0, eps: 1e-6, theta: 10000., offset: 0.,
+                    pos: 0, eps: 1e-6, theta: 10000., offset: 0., rope_delta: 0,
                 }, vec![0.1; if conv == 0 { 256 } else { 644 }]).unwrap();
                 let mut jobs: Vec<_> = rows.iter().map(|&rows| Matrix {
                     width, rows, ..column(&data[..rows * width * 4])
@@ -1427,7 +1460,7 @@ mod tests {
             let channels = 2 * nk * dk + heads * dv;
             let data = |len: u32, freq: f32| (0..len).map(|i| (i as f32 * freq + 0.3).sin()).collect::<Vec<_>>();
             let make = || State::new(Shape {
-                nk, heads, dk, dv, conv, gate: 0, rotary: 0, pos: 0, eps: 1e-6, theta: 1., offset: 0.,
+                nk, heads, dk, dv, conv, gate: 0, rotary: 0, pos: 0, eps: 1e-6, theta: 1., offset: 0., rope_delta: 0,
             }, data(channels * conv + 2 * heads + dv, 0.31)).unwrap();
             let (mut candidate, mut serial) = (make(), make());
             let bytes = |n, f| data(n, f).into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
@@ -1557,7 +1590,7 @@ mod tests {
         let mut state = State::new(
             Shape {
                 nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32,
-                conv: 0, gate: 1, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0,
+                conv: 0, gate: 1, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0,
             },
             qk_norm,
         ).unwrap();
@@ -1654,7 +1687,7 @@ mod tests {
         let mut state16 = State::new(
             Shape {
                 nk: nk as u32, heads: heads as u32, dk: dk as u32, dv: dk as u32,
-                conv: 0, gate: 2, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0,
+                conv: 0, gate: 2, rotary: rotary as u32, pos: 0, eps, theta, offset: 0.0, rope_delta: 0,
             },
             vec![1.0f32; 2 * dk],
         ).unwrap();

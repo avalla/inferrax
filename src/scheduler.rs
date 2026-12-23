@@ -10,8 +10,9 @@
 
 mod lookahead;
 
-use crate::{Checkpoint, DFlash2, Decoder, dflash2, qwen4::Qwen4};
+use crate::{Checkpoint, DFlash2, Decoder, dflash2, qwen4::Qwen4, vision::{ImageSpanKey, PromptMultimodal}};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use surgecore::{
     engine::{
         EngineConfig, EngineCore,
@@ -39,6 +40,8 @@ struct Sequence<'a> {
     prompt_len: usize,
     computed: usize,
     fed_tokens: Vec<u32>,
+    image_keys: Vec<ImageSpanKey>,
+    multimodal: Option<Arc<PromptMultimodal>>,
     snapshots: Vec<crate::decoder::PromptSnapshot>,
     pending_checkpoints: Vec<usize>,
     resume_drafting: usize,
@@ -47,9 +50,48 @@ struct Sequence<'a> {
 
 struct PrefixEntry<'a> {
     tokens: Vec<u32>,
+    image_keys: Vec<ImageSpanKey>,
     decoder: Decoder<'a>,
     dflash: Option<dflash2::Session>,
     snapshots: Vec<crate::decoder::PromptSnapshot>,
+}
+
+fn multimodal_lcp(
+    tokens_a: &[u32],
+    keys_a: &[ImageSpanKey],
+    tokens_b: &[u32],
+    keys_b: &[ImageSpanKey],
+) -> usize {
+    let mut lcp = tokens_a.iter().zip(tokens_b).take_while(|(a, b)| a == b).count();
+    if keys_a.is_empty() && keys_b.is_empty() {
+        return lcp;
+    }
+    let mut ia = keys_a.iter().filter(|k| k.start < lcp);
+    let mut ib = keys_b.iter().filter(|k| k.start < lcp);
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(a), Some(b)) => {
+                if a != b {
+                    lcp = lcp.min(a.start.min(b.start));
+                    break;
+                }
+                if a.start + a.n_tokens > lcp {
+                    lcp = a.start;
+                    break;
+                }
+            }
+            (Some(a), None) => {
+                lcp = lcp.min(a.start);
+                break;
+            }
+            (None, Some(b)) => {
+                lcp = lcp.min(b.start);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    lcp
 }
 
 /// Outcome of a prefix-cache lookup when submitting a request.
@@ -295,6 +337,22 @@ impl<'a> Scheduler<'a> {
         max_new: usize,
         checkpoints: &[usize],
     ) -> Result<CacheLookup, String> {
+        self.submit_multimodal(id, tokens, max_new, checkpoints, None)
+    }
+
+    /// Queue a request with optional multimodal image embeddings and 3D MRoPE metadata.
+    /// Prefix cache lookups compare both token IDs and image content hashes/spans so
+    /// multi-turn image conversations hit cache cleanly while edited/swapped images roll back.
+    pub fn submit_multimodal(
+        &mut self,
+        id: &str,
+        tokens: Vec<u32>,
+        max_new: usize,
+        checkpoints: &[usize],
+        multimodal: Option<Arc<PromptMultimodal>>,
+    ) -> Result<CacheLookup, String> {
+        let multimodal = multimodal.filter(|m| !m.is_empty());
+        let new_image_keys: Vec<ImageSpanKey> = multimodal.as_ref().map_or_else(Vec::new, |m| m.keys());
         self.healthy()?;
         if self.ids.contains_key(id) || self.pending.iter().any(|e| e.id == id) {
             return Err(format!("duplicate request id: {id}"));
@@ -315,7 +373,7 @@ impl<'a> Scheduler<'a> {
                 if e.decoder.position() != Some(e.tokens.len()) || e.tokens.is_empty() {
                     continue;
                 }
-                let lcp = tokens.iter().zip(&e.tokens).take_while(|(a, b)| a == b).count();
+                let lcp = multimodal_lcp(&tokens, &new_image_keys, &e.tokens, &e.image_keys);
                 if lcp > best_miss_lcp || (lcp == best_miss_lcp && e.tokens.len() > best_miss_len) {
                     best_miss_lcp = lcp;
                     best_miss_len = e.tokens.len();
@@ -355,6 +413,7 @@ impl<'a> Scheduler<'a> {
                         let ok = entry.decoder.restore_prompt_snapshot(&entry.snapshots[sidx]);
                         if ok {
                             entry.tokens.truncate(snap_pos);
+                            entry.image_keys.retain(|k| k.start + k.n_tokens <= snap_pos);
                             entry.snapshots.retain(|s| s.pos() <= snap_pos);
                             if let Some(df) = self.dflash {
                                 entry.dflash = df.session().ok().map(|mut s| {
@@ -451,6 +510,8 @@ impl<'a> Scheduler<'a> {
             prompt_len: tokens.len(),
             computed: cached_len,
             fed_tokens,
+            image_keys: new_image_keys,
+            multimodal,
             snapshots,
             pending_checkpoints,
             resume_drafting: 0,
@@ -477,7 +538,10 @@ impl<'a> Scheduler<'a> {
             return;
         }
         trim_entry_snapshots(&mut seq.snapshots, 6);
-        if let Some(pos) = self.prefix_cache.iter().position(|e| e.tokens == seq.fed_tokens) {
+        let retained_keys: Vec<ImageSpanKey> = seq.image_keys.into_iter()
+            .filter(|k| k.start + k.n_tokens <= seq.computed)
+            .collect();
+        if let Some(pos) = self.prefix_cache.iter().position(|e| e.tokens == seq.fed_tokens && e.image_keys == retained_keys) {
             self.prefix_cache.remove(pos);
         }
         while self.prefix_cache.len() >= self.prefix_cache_cap {
@@ -485,6 +549,7 @@ impl<'a> Scheduler<'a> {
         }
         self.prefix_cache.push_back(PrefixEntry {
             tokens: seq.fed_tokens,
+            image_keys: retained_keys,
             decoder,
             dflash: seq.dflash,
             snapshots: seq.snapshots,
@@ -883,7 +948,7 @@ impl<'a> Scheduler<'a> {
             .iter().chain(drafts).map(|&token| u32::try_from(token).map_err(|_| "negative input token"))
             .collect::<Result<Vec<_>, _>>()?;
         let sequence = self.sequences.get_mut(&handle).ok_or("scheduled decoder disappeared")?;
-        let decoder = match sequence.decoder.take() {
+        let mut decoder = match sequence.decoder.take() {
             Some(decoder) => decoder,
             None => {
                 let mut d = self.checkpoint.decoder_with_max_model_len(self.max_model_len_override)?;
@@ -893,6 +958,11 @@ impl<'a> Scheduler<'a> {
                 d
             }
         };
+        if sequence.computed < sequence.prompt_len {
+            if let Some(mm) = &sequence.multimodal {
+                decoder.set_multimodal(Some(Arc::clone(mm)));
+            }
+        }
         if let Some(df) = self.dflash {
             if sequence.dflash.is_none() {
                 let mut session = df.session()?;

@@ -3,7 +3,9 @@ use crate::{
     mistral5::{Mistral5, Mistral5PromptSnap},
     qwen4::{Qwen4, Qwen4PromptSnap},
     qwen35::{Qwen35, Qwen35PromptSnap},
+    vision::PromptMultimodal,
 };
+use std::sync::Arc;
 
 pub(crate) enum PromptSnapshot {
     Mistral5(Mistral5PromptSnap),
@@ -64,6 +66,7 @@ pub struct Decoder<'a> {
     vocab: usize,
     position: Option<usize>,
     limit: usize,
+    multimodal: Option<Arc<PromptMultimodal>>,
 }
 
 impl Checkpoint {
@@ -118,12 +121,17 @@ impl Checkpoint {
                 }
             }
         };
-        Ok(Decoder { checkpoint: self, state, vocab, position: Some(0), limit })
+        Ok(Decoder { checkpoint: self, state, vocab, position: Some(0), limit, multimodal: None })
     }
 }
 
 impl Decoder<'_> {
     pub fn vocab_size(&self) -> usize { self.vocab }
+
+    /// Attach optional multimodal image features and 3D MRoPE positions for the upcoming prompt.
+    pub fn set_multimodal(&mut self, mm: Option<Arc<PromptMultimodal>>) {
+        self.multimodal = mm.filter(|m| !m.is_empty());
+    }
 
     /// Effective input positions, including any tighter attention implementation limit.
     pub fn context_limit(&self) -> usize { self.limit }
@@ -275,7 +283,7 @@ impl Decoder<'_> {
         let mut active: Vec<_> = rows.iter_mut().zip(&saved).filter_map(|((d, x), saved)| {
             let (end, Some(_)) = saved.as_ref().ok()? else { return None };
             let State::Qwen4(s) = &mut d.state else { unreachable!() };
-            Some((s, *x, end - x.len()))
+            Some((s, *x, end - x.len(), d.multimodal.as_deref()))
         }).collect();
         let hidden = Qwen4::forward_batch_capturing(c, &mut active, capture_layers, Some((&head, false)));
         let inputs: Vec<_> = hidden.iter().filter_map(|r| {
@@ -431,7 +439,7 @@ impl Decoder<'_> {
             return Ok((end, hidden, Vec::new(), pre_tok));
         }
         if let State::Qwen35(s) = &mut self.state {
-            let (hidden, pre_tok) = s.forward_chunk(self.checkpoint, tokens, start, emit_greedy)?;
+            let (hidden, pre_tok) = s.forward_chunk(self.checkpoint, tokens, start, emit_greedy, self.multimodal.as_deref())?;
             return Ok((end, hidden, Vec::new(), pre_tok));
         }
         unreachable!()
@@ -474,7 +482,8 @@ impl Decoder<'_> {
             };
             let start = end - tokens.len();
             let State::Qwen4(state) = &mut decoder.state else { unreachable!() };
-            match state.try_prefill(checkpoint, tokens, start, capture_layers, emit) {
+            let mm = decoder.multimodal.as_deref();
+            match state.try_prefill(checkpoint, tokens, start, capture_layers, emit, mm) {
                 Ok(Some(out)) => {
                     // Pad skipped_capture prefix with empty sentinels? No: Scheduler checks
                     // captured.len() vs advanced and calls skip_context(advanced - captured.len()).
@@ -505,7 +514,7 @@ impl Decoder<'_> {
                 let State::Qwen4(state) = &mut decoder.state else { unreachable!() };
                 let (span, rest) = tokens.split_at(remaining.min(Qwen4::BATCH_TOKENS).min(tokens.len()));
                 if !emit || !rest.is_empty() { all_final_emit = false; }
-                active.push((state, span, *end - tokens.len()));
+                active.push((state, span, *end - tokens.len(), decoder.multimodal.as_deref()));
                 destinations.push(result);
                 *tokens = rest;
                 remaining -= span.len();
@@ -537,5 +546,10 @@ impl Decoder<'_> {
 
     pub(crate) fn finish_advance(&mut self, end: usize) {
         self.position = Some(end);
+        if let Some(mm) = &self.multimodal {
+            if end >= mm.mrope_positions.len() {
+                self.multimodal = None;
+            }
+        }
     }
 }
