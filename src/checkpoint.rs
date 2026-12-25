@@ -432,6 +432,10 @@ impl Checkpoint {
         Ok(())
     }
 
+    pub fn expert_io_stats(&self) -> Option<crate::ExpertIoStats> {
+        self.experts.as_ref().map(|cache| cache.borrow().io_stats())
+    }
+
     pub fn expert_stats(&self) -> Option<ExpertStats> {
         self.experts.as_ref().map(|cache| cache.borrow().stats())
     }
@@ -1206,12 +1210,10 @@ impl Checkpoint {
             if missing.is_empty() {
                 break;
             }
-            // Pipeline up to 24 disk reads ahead across the 4-thread reader pool
-            // without blocking the sync_channel(32) queue, then resolve cleanly.
-            const PIPE: usize = 64;
+            let depth = cache.borrow().depth;
             let mut scheduled = 0usize;
             for resolve_idx in 0..missing.len() {
-                while scheduled < missing.len() && scheduled < resolve_idx + PIPE {
+                while scheduled < missing.len() && scheduled < resolve_idx + depth {
                     let (j, id) = missing[scheduled];
                     self.prefetch_expert(&switch_names[j], id)?;
                     scheduled += 1;
@@ -1360,10 +1362,10 @@ impl Checkpoint {
             if missing.is_empty() {
                 break;
             }
-            const PIPE: usize = 64;
+            let depth = cache.borrow().depth;
             let mut scheduled = 0usize;
             for resolve_idx in 0..missing.len() {
-                while scheduled < missing.len() && scheduled < resolve_idx + PIPE {
+                while scheduled < missing.len() && scheduled < resolve_idx + depth {
                     let (j, id) = missing[scheduled];
                     self.prefetch_expert(&switch_names[j], id)?;
                     scheduled += 1;
@@ -1481,10 +1483,10 @@ impl Checkpoint {
                 }
             }
             if missing.is_empty() { break; }
-            const PIPE: usize = 64;
+            let depth = cache.borrow().depth;
             let mut scheduled = 0usize;
             for resolve_idx in 0..missing.len() {
-                while scheduled < missing.len() && scheduled < resolve_idx + PIPE {
+                while scheduled < missing.len() && scheduled < resolve_idx + depth {
                     let (j, id) = missing[scheduled];
                     self.prefetch_mxfp4_expert(&switch_names[j], id)?;
                     scheduled += 1;

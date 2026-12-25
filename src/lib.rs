@@ -1,6 +1,15 @@
 //! Inference-only text decoders and resident MoE kernels for Apple Silicon.
 
 mod checkpoint;
+mod stream;
+pub use stream::TokenStream;
+
+fn env_count(key: &str, default: usize, range: std::ops::RangeInclusive<usize>) -> Result<usize, String> {
+    let Some(raw) = std::env::var_os(key) else { return Ok(default) };
+    raw.to_str().and_then(|s| s.parse().ok()).filter(|n| range.contains(n))
+        .ok_or_else(|| format!("{key} must be in {range:?}"))
+}
+
 mod decoder;
 pub mod dflash2;
 mod experts;
@@ -16,9 +25,9 @@ pub mod server;
 pub mod ui;
 pub mod vision;
 pub use checkpoint::Checkpoint;
-pub use decoder::{Decoder, greedy_token};
+pub use decoder::{Decoder, PromptLookup, greedy_token};
 pub use dflash2::{DFlash2, DFlash2Stats};
-pub use experts::ExpertStats;
+pub use experts::{ExpertIoStats, ExpertStats};
 pub use linear::MemoryStats;
 pub use quant::{ActQuantMode, GpuQuantMatrix, QuantDispatch, QuantEngine, QuantFormat, QuantLayout, QuantMatrix};
 pub use server::{Server, ServerConfig, ServerStats};

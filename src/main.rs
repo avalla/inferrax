@@ -208,6 +208,19 @@ fn is_help_flag(s: &std::ffi::OsStr) -> bool {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|cmd| cmd == "tune") {
+        // Embed the utility so a standalone release binary also works outside
+        // the repo. Use argv, never a shell or a user-controlled source path.
+        use std::os::unix::process::CommandExt;
+        let err = match std::env::current_exe() {
+            Ok(exe) => std::process::Command::new("python3")
+                .args(["-I", "-c", include_str!("../benchmarks/tune.py")])
+                .arg(exe).args(&args[1..]).exec(),
+            Err(err) => err,
+        };
+        ui::print_error(&format!("cannot start tuner (requires Python 3.9+): {err}"));
+        return ExitCode::FAILURE;
+    }
     if args.is_empty() {
         ui::print_help(true);
         return ExitCode::from(2);

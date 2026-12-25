@@ -85,6 +85,7 @@ pub(crate) struct Qwen4PromptSnap {
 // Direct mapping bounds memory and avoids allocator traffic on replacement.
 struct PleRows {
     tags: Vec<Option<usize>>,
+    counts: [u64; 3],
     data: Vec<f32>,
     width: usize,
 }
@@ -95,12 +96,16 @@ impl PleRows {
         let stride = width.checked_mul(size_of::<f32>())?.checked_add(size_of::<Option<usize>>())?;
         let slots = budget / stride;
         if slots == 0 { return None; }
-        Some(Self { tags: vec![None; slots], data: vec![0.; slots * width], width })
+        Some(Self { counts: [0; 3], tags: vec![None; slots], data: vec![0.; slots * width], width })
     }
 
-    fn append(&self, row: usize, dst: &mut Vec<f32>) -> bool {
+    fn append(&mut self, row: usize, dst: &mut Vec<f32>) -> bool {
         let slot = row % self.tags.len();
-        if self.tags[slot] != Some(row) { return false; }
+        if self.tags[slot] != Some(row) {
+            self.counts[1] += 1;
+            return false;
+        }
+        self.counts[0] += 1;
         let start = slot * self.width;
         dst.extend_from_slice(&self.data[start..start + self.width]);
         true
@@ -110,6 +115,7 @@ impl PleRows {
         let slot = row % self.tags.len();
         let start = slot * self.width;
         self.data[start..start + self.width].copy_from_slice(values);
+        if self.tags[slot].is_some_and(|tag| tag != row) { self.counts[2] += 1; }
         self.tags[slot] = Some(row);
     }
 }
@@ -176,6 +182,16 @@ fn ple_layers(cfg: &Value, count: usize) -> Result<Vec<bool>, String> {
 }
 
 impl Qwen4 {
+    pub(crate) fn ple_stats(&self) -> [u64; 3] {
+        let mut total = [0; 3];
+        for layer in &self.layers {
+            if let Some(rows) = layer.ple.as_ref().and_then(|ple| ple.meta.rows.as_ref()) {
+                for (sum, n) in total.iter_mut().zip(rows.borrow().counts) { *sum += n; }
+            }
+        }
+        total
+    }
+
     pub(crate) const BATCH_TOKENS: usize = 8;
     pub(crate) const BATCH_ROWS: usize = crate::linear::attention::MAX_ROUTED_ROWS;
 
@@ -1277,10 +1293,10 @@ impl Ple {
         let norm_conv_name = format!("{base}.norm_conv.weight");
         Ok(Self {
             meta: Rc::new(PleMeta {
-                rows: if std::env::var("INFERRAX_M3").as_deref() == Ok("1") {
-                    PleRows::new(head_dim, 2 << 20).map(std::cell::RefCell::new)
-                } else {
-                    None
+                rows: {
+                    let default = if std::env::var("INFERRAX_M3").as_deref() == Ok("1") { 2048 } else { 0 };
+                    let kib = crate::env_count("INFERRAX_PLE_KIB", default, 0..=8192)?;
+                    PleRows::new(head_dim, kib << 10).map(std::cell::RefCell::new)
                 },
                 shard_names,
                 shard_ids,
@@ -1363,27 +1379,34 @@ impl Ple {
         self.cached_gpu_binding(c).is_some()
     }
 
+    // Only immutable row data is shared. Each sequence advances its own
+    // n-gram state, including speculative branches and rollback.
+    fn append_rows(m: &PleMeta, c: &Checkpoint, rows: Vec<usize>, embeds: &mut Vec<f32>) -> Result<(), String> {
+        let mut cache = m.rows.as_ref().map(|r| r.borrow_mut());
+        for row in rows {
+            if cache.as_mut().is_some_and(|r| r.append(row, embeds)) {
+                continue;
+            }
+            let s_idx = row / m.rows_per_shard;
+            let shard = &m.shard_names[s_idx];
+            let len = match m.shard_ids[s_idx] {
+                Some(id) => c.row_into_by_id(id, shard, row % m.rows_per_shard, embeds)?,
+                None => c.row_into(shard, row % m.rows_per_shard, embeds)?,
+            };
+            if len != m.head_dim { return Err(format!("invalid {shard} head width")); }
+            if let Some(r) = &mut cache {
+                r.insert(row, &embeds[embeds.len() - len..]);
+            }
+        }
+        Ok(())
+    }
+
     fn peek_embeddings(&self, c: &Checkpoint, tokens: &[u32]) -> Result<(Vec<f32>, NGrams), String> {
         let m = &self.meta;
         let mut ng = self.ngrams.clone();
         let mut embeds = Vec::with_capacity(tokens.len() * m.embed_dim);
-        let mut cache = m.rows.as_ref().map(|r| r.borrow_mut());
         for &token in tokens {
-            for row in ng.rows(token) {
-                if cache.as_ref().is_some_and(|r| r.append(row, &mut embeds)) {
-                    continue;
-                }
-                let s_idx = row / m.rows_per_shard;
-                let shard = &m.shard_names[s_idx];
-                let len = match m.shard_ids[s_idx] {
-                    Some(id) => c.row_into_by_id(id, shard, row % m.rows_per_shard, &mut embeds)?,
-                    None => c.row_into(shard, row % m.rows_per_shard, &mut embeds)?,
-                };
-                if len != m.head_dim { return Err(format!("invalid {shard} head width")); }
-                if let Some(r) = &mut cache {
-                    r.insert(row, &embeds[embeds.len() - len..]);
-                }
-            }
+            Self::append_rows(m, c, ng.rows(token), &mut embeds)?;
         }
         Ok((embeds, ng))
     }
@@ -1436,12 +1459,7 @@ impl Ple {
     fn embedding(&mut self, c: &Checkpoint, token: u32) -> Result<Vec<f32>, String> {
         let m = &self.meta;
         let mut embedding = Vec::with_capacity(m.embed_dim);
-        for row in self.ngrams.rows(token) {
-            let shard = &m.shard_names[row / m.rows_per_shard];
-            let head = c.row(shard, row % m.rows_per_shard)?;
-            if head.len() != m.head_dim { return Err(format!("invalid {shard} head width")); }
-            embedding.extend(head);
-        }
+        Self::append_rows(m, c, self.ngrams.rows(token), &mut embedding)?;
         Ok(embedding)
     }
 
@@ -1531,6 +1549,7 @@ mod tests {
         cache.insert(other, &[5., 6., 7.]);
         assert!(!cache.append(0, &mut dst));
         assert!(cache.append(other, &mut dst));
+        assert_eq!(cache.counts, [2, 2, 1]);
         assert_eq!(dst, vec![1., 2., 3., 4., 5., 6., 7.]);
     }
 

@@ -1,6 +1,6 @@
 //! Bounded prompt lookup. Predictions are hints, never authoritative tokens.
 
-pub(super) fn digit_ids(tokenizer: &tokenizers::Tokenizer, vocab: u32) -> Option<[i32; 10]> {
+pub(crate) fn digit_ids(tokenizer: &tokenizers::Tokenizer, vocab: u32) -> Option<[i32; 10]> {
     let encoded = tokenizer.encode("0123456789", false).ok()?;
     let ids: [u32; 10] = encoded.get_ids().try_into().ok()?;
     for (i, &id) in ids.iter().enumerate() {
@@ -45,7 +45,7 @@ fn counters(mut ids: &[i32], digits: &[i32; 10], cap: usize) -> Option<Vec<i32>>
     Some(out)
 }
 
-pub(super) fn propose(history: &[i32], new: &[i32], cap: usize, vocab: u32, digits: Option<&[i32; 10]>) -> Vec<i32> {
+pub(crate) fn propose(history: &[i32], new: &[i32], cap: usize, vocab: u32, digits: Option<&[i32; 10]>) -> Vec<i32> {
     let tail = &history[history.len().saturating_sub(512)..];
     let mut ids = Vec::with_capacity(tail.len() + new.len() + cap);
     ids.extend_from_slice(tail);
