@@ -503,9 +503,16 @@ static bool q35_encode_q2_swiglu(const Q35Pipelines *p, id<MTLComputeCommandEnco
     return true;
 }
 
-static bool q35_encode_dense(const Q35Pipelines *p, id<MTLComputeCommandEncoder> enc,
+static bool q35_encode_gate(const Q35Pipelines *p, id<MTLComputeCommandEncoder> enc,
                              const Projection *job, id<MTLBuffer> x_buf, id<MTLBuffer> y_buf,
                              size_t count) {
+    // Small native affine gates use FP32 input even for batched prefill.
+    // The half scratch may hold a rotated vector, so never select NAX here.
+    if (job->layout.bits == 2u) {
+        if (job->layout.group != 128u || job->rows % 4u || job->layout.cols % 1024u)
+            return false;
+        return q35_encode_q2(p, enc, job, x_buf, 0, nil, false, y_buf, 0, count);
+    }
     id<MTLBuffer> wb = nil;
     size_t w_off = 0, s_off = 0, b_off = 0;
     if (!m5_bind_proj_direct(job, &wb, &w_off, &s_off, &b_off)) return false;
@@ -724,8 +731,8 @@ bool emlx_qwen35_forward(void *handle,
                 // 2a. GatedDeltaNet projections concurrently!
                 if (!q35_encode_q2(p, encoder, &L->p0, proj_in, 0, a->x_h, use_nax, a->qkv, 0, count) ||
                     !q35_encode_q2(p, encoder, &L->p1, proj_in, 0, a->x_h, use_nax, a->z_or_out, 0, count) ||
-                    !q35_encode_dense(p, encoder, &L->p2, a->h_buf, a->b_buf, count) ||
-                    !q35_encode_dense(p, encoder, &L->p3, a->h_buf, a->a_buf, count)) {
+                    !q35_encode_gate(p, encoder, &L->p2, a->h_buf, a->b_buf, count) ||
+                    !q35_encode_gate(p, encoder, &L->p3, a->h_buf, a->a_buf, count)) {
                     [encoder endEncoding];
                     report(error, capacity, @"Qwen3.5 linear_attn projections must be packed");
                     return false;

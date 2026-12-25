@@ -80,7 +80,43 @@ pub(crate) struct Qwen4PromptSnap {
     ple_meta: Vec<(NGrams, ShortConv, u32)>,
 }
 
+// A PLE layer owns its shard list. The key is the global row, never the
+// shard-local offset. Store only completed lookups, not n-gram history.
+// Direct mapping bounds memory and avoids allocator traffic on replacement.
+struct PleRows {
+    tags: Vec<Option<usize>>,
+    data: Vec<f32>,
+    width: usize,
+}
+
+impl PleRows {
+    fn new(width: usize, budget: usize) -> Option<Self> {
+        if width == 0 { return None; }
+        let stride = width.checked_mul(size_of::<f32>())?.checked_add(size_of::<Option<usize>>())?;
+        let slots = budget / stride;
+        if slots == 0 { return None; }
+        Some(Self { tags: vec![None; slots], data: vec![0.; slots * width], width })
+    }
+
+    fn append(&self, row: usize, dst: &mut Vec<f32>) -> bool {
+        let slot = row % self.tags.len();
+        if self.tags[slot] != Some(row) { return false; }
+        let start = slot * self.width;
+        dst.extend_from_slice(&self.data[start..start + self.width]);
+        true
+    }
+
+    fn insert(&mut self, row: usize, values: &[f32]) {
+        let slot = row % self.tags.len();
+        let start = slot * self.width;
+        self.data[start..start + self.width].copy_from_slice(values);
+        self.tags[slot] = Some(row);
+    }
+}
+
 struct PleMeta {
+    // Shared only by decoders cloned from this immutable checkpoint template.
+    rows: Option<std::cell::RefCell<PleRows>>,
     shard_names: Vec<String>,
     shard_ids: Vec<Option<usize>>,
     key_name: String,
@@ -1241,6 +1277,11 @@ impl Ple {
         let norm_conv_name = format!("{base}.norm_conv.weight");
         Ok(Self {
             meta: Rc::new(PleMeta {
+                rows: if std::env::var("INFERRAX_M3").as_deref() == Ok("1") {
+                    PleRows::new(head_dim, 2 << 20).map(std::cell::RefCell::new)
+                } else {
+                    None
+                },
                 shard_names,
                 shard_ids,
                 key_id: c.entry_id(&format!("{key_name}.weight")),
@@ -1326,8 +1367,12 @@ impl Ple {
         let m = &self.meta;
         let mut ng = self.ngrams.clone();
         let mut embeds = Vec::with_capacity(tokens.len() * m.embed_dim);
+        let mut cache = m.rows.as_ref().map(|r| r.borrow_mut());
         for &token in tokens {
             for row in ng.rows(token) {
+                if cache.as_ref().is_some_and(|r| r.append(row, &mut embeds)) {
+                    continue;
+                }
                 let s_idx = row / m.rows_per_shard;
                 let shard = &m.shard_names[s_idx];
                 let len = match m.shard_ids[s_idx] {
@@ -1335,6 +1380,9 @@ impl Ple {
                     None => c.row_into(shard, row % m.rows_per_shard, &mut embeds)?,
                 };
                 if len != m.head_dim { return Err(format!("invalid {shard} head width")); }
+                if let Some(r) = &mut cache {
+                    r.insert(row, &embeds[embeds.len() - len..]);
+                }
             }
         }
         Ok((embeds, ng))
@@ -1467,6 +1515,23 @@ mod tests {
         assert!(dense_limit(&cfg).is_err());
         cfg["indexer_compress_ratio"] = json!(0);
         assert!(dense_limit(&cfg).is_err());
+    }
+
+    #[test]
+    fn ple_rows_are_bounded_and_collisions_are_misses() {
+        assert!(PleRows::new(0, 100).is_none());
+        assert!(PleRows::new(3, 1).is_none());
+        assert!(PleRows::new(usize::MAX, 64).is_none());
+        let mut cache = PleRows::new(3, 128).unwrap();
+        let mut dst = vec![1.];
+        assert!(!cache.append(0, &mut dst));
+        cache.insert(0, &[2., 3., 4.]);
+        assert!(cache.append(0, &mut dst));
+        let other = cache.tags.len();
+        cache.insert(other, &[5., 6., 7.]);
+        assert!(!cache.append(0, &mut dst));
+        assert!(cache.append(other, &mut dst));
+        assert_eq!(dst, vec![1., 2., 3., 4., 5., 6., 7.]);
     }
 
     #[test]

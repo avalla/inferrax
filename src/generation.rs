@@ -85,6 +85,21 @@ fn positive(name: &str, value: &str, max: usize) -> Result<usize, String> {
         .ok_or_else(|| format!("{name} must be between 1 and {max}"))
 }
 
+// Explicit opt-in for a single interactive sequence on an 18 GiB Mac.
+// These are independent cache ceilings, not reservations or a process limit.
+fn m3_budgets(kind: &str, enabled: bool) -> Option<(usize, usize)> {
+    if !enabled { return None; }
+    match kind {
+        "qwen3_5_text" | "qwen3_5" => Some((9216 << 20, 0)),
+        "qwen4_moe_text" => Some((2048 << 20, 8192 << 20)),
+        _ => None,
+    }
+}
+
+fn m3_enabled() -> bool {
+    std::env::var("INFERRAX_M3").as_deref() == Ok("1")
+}
+
 pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String> {
     let args = args
         .iter()
@@ -182,11 +197,14 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
         }
         args = rest;
     }
-    let cache_bytes = expert.unwrap_or(0);
-    let shared_bytes = shared.unwrap_or(0);
     let start = Instant::now();
     // SAFETY: all generation commands require completed, immutable checkpoints.
     let mut model = unsafe { Checkpoint::open(dir) }?;
+    let kind = model.text()["model_type"].as_str().unwrap_or("");
+    let (default_shared, default_experts) =
+        m3_budgets(kind, !is_batch && m3_enabled()).unwrap_or_default();
+    let cache_bytes = expert.unwrap_or(default_experts);
+    let shared_bytes = shared.unwrap_or(default_shared);
     if let Some(q) = target_quant {
         model.set_target_quant(q);
     }
@@ -248,6 +266,7 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     let prefilled = Instant::now();
     let prefill_waits = model.metal_waits();
     let mut token = greedy_token(&logits)?;
+    let after_prefill = model.expert_stats();
     let first = Instant::now();
     let mut generated = vec![token];
 
@@ -349,6 +368,12 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
             "decode_tok_s": (steps > 0 && decode_secs > 0.).then(|| steps as f64 / decode_secs),
             "prefill_waits": prefill_waits, "decode_waits": model.metal_waits() - prefill_waits,
             "expert_cache": cache,
+            "experts_decode_only": after_prefill.zip(model.expert_stats()).map(|(a, b)| json!({
+                "hits": b.hits.saturating_sub(a.hits),
+                "misses": b.misses.saturating_sub(a.misses),
+                "evictions": b.evictions.saturating_sub(a.evictions),
+                "bytes_read": b.bytes_read.saturating_sub(a.bytes_read),
+            })),
             "shared_cache": (shared_bytes > 0).then(|| json!({
                 "budget_bytes": shared_bytes, "resident_bytes": model.shared_cache_bytes(),
             })),
@@ -907,6 +932,14 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_owned();
+    if let Some((shared, experts)) = m3_budgets(&model_type, m3_enabled()) {
+        if !args.chunks_exact(2).any(|p| p[0] == "--shared-cache-mib") {
+            shared_bytes = shared;
+        }
+        if !args.chunks_exact(2).any(|p| p[0] == "--expert-cache-mib") {
+            expert_bytes = experts;
+        }
+    }
     let effective_shared = if model_type == "mistral_large5" && shared_bytes == (2048 << 20) {
         6144 << 20
     } else {
@@ -1354,4 +1387,18 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
 
     eprintln!("  {}\n", st.muted("Bye!"));
     Ok(())
+}
+
+#[cfg(test)]
+mod m3_tests {
+    use super::m3_budgets;
+
+    #[test]
+    fn only_supported_models_get_opt_in_budgets() {
+        assert_eq!(m3_budgets("qwen3_5_text", true), Some((9216 << 20, 0)));
+        assert_eq!(m3_budgets("qwen4_moe_text", true), Some((2048 << 20, 8192 << 20)));
+        assert_eq!(m3_budgets("qwen4_moe_text", false), None);
+        assert_eq!(m3_budgets("mistral_large5", true), None);
+        assert_eq!(m3_budgets("qwen3_5_moe_text", true), None);
+    }
 }
