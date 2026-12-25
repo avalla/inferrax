@@ -8,7 +8,7 @@
 //! share layer projections; emitting rows also share vocabulary dispatches.
 //! New requests can enter between any two ticks.
 
-mod lookahead;
+pub(crate) mod lookahead;
 
 use crate::{Checkpoint, DFlash2, Decoder, dflash2, qwen4::Qwen4, vision::{ImageSpanKey, PromptMultimodal}};
 use std::collections::{HashMap, VecDeque};
@@ -813,8 +813,10 @@ impl<'a> Scheduler<'a> {
                                     decoder.propose_mtp(anchor, eff_cap)?
                                         .into_iter().map(|id| id as i32).collect()
                                 } else if sequence.prefix_offset > 0 && !sequence.fed_tokens.is_empty() {
-                                    let full: Vec<i32> = sequence.fed_tokens.iter().map(|&t| t as i32).collect();
-                                    lookahead::propose(&full, &sampled[start..], cap, self.vocab, self.digits.as_ref())
+                                    // The proposer only uses the most recent 512 tokens.
+                                    let from = sequence.fed_tokens.len().saturating_sub(512);
+                                    let tail: Vec<i32> = sequence.fed_tokens[from..].iter().map(|&t| t as i32).collect();
+                                    lookahead::propose(&tail, &sampled[start..], cap, self.vocab, self.digits.as_ref())
                                 } else {
                                     lookahead::propose(&req.tokens, &sampled[start..], cap, self.vocab, self.digits.as_ref())
                                 };

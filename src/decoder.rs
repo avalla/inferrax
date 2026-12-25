@@ -1,3 +1,6 @@
+mod lookup;
+pub use lookup::PromptLookup;
+
 use crate::{
     Checkpoint,
     mistral5::{Mistral5, Mistral5PromptSnap},

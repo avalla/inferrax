@@ -25,7 +25,7 @@ pub mod server;
 pub mod ui;
 pub mod vision;
 pub use checkpoint::Checkpoint;
-pub use decoder::{Decoder, greedy_token};
+pub use decoder::{Decoder, PromptLookup, greedy_token};
 pub use dflash2::{DFlash2, DFlash2Stats};
 pub use experts::{ExpertIoStats, ExpertStats};
 pub use linear::MemoryStats;

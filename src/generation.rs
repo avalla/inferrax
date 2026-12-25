@@ -157,7 +157,7 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
                         .ok_or_else(|| format!("invalid {flag} size in MiB"))?,
                 );
             }
-            "--lookahead" if is_batch => {
+            "--lookahead" if is_batch || matches!(cmd, "generate" | "bench-decode") => {
                 if lookahead.is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
@@ -261,6 +261,10 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
             .collect::<Result<Vec<_>, _>>()?
     };
     let mut decoder = model.decoder()?;
+    let mut lookup = match lookahead.unwrap_or(0) {
+        0 => None,
+        max => Some(decoder.prompt_lookup(&tokens, t.as_ref().ok_or("lookahead needs tokenizer")?, max)?),
+    };
     let ready = Instant::now();
     // Keep the packed vocabulary projection and argmax on the GPU where
     // supported. Retain the full-logit reference path for A/B comparisons.
@@ -293,9 +297,18 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     emit(token)?;
 
     while generated.len() < count && !model.is_eos(token) {
-        token = decoder.greedy(&[token])?;
-        generated.push(token);
-        emit(token)?;
+        if let Some(engine) = lookup.as_mut() {
+            for id in engine.step(&mut decoder, token, count - generated.len())? {
+                generated.push(id);
+                emit(id)?;
+                token = id;
+                if model.is_eos(id) { break; }
+            }
+        } else {
+            token = decoder.greedy(&[token])?;
+            generated.push(token);
+            emit(token)?;
+        }
     }
     let end = Instant::now();
     let Some(t) = t else {
@@ -362,6 +375,10 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
                 "footprint_bytes": mem.phys_footprint_bytes, "peak_bytes": mem.phys_footprint_peak_bytes,
                 "rss_peak_bytes": mem.rss_peak_bytes, "metal_bytes": mem.metal_allocated_bytes,
             },
+            "lookup": lookup.as_ref().map(|p| json!({
+                "windows": p.windows, "proposed": p.proposed, "submitted": p.submitted,
+                "accepted": p.accepted, "replayed": p.replayed,
+            })),
             "ple_prefill": ple(ple_before),
             "ple_decode": ple(std::array::from_fn(|i| ple_after[i].saturating_sub(ple_before[i]))),
             "io_prefill": io_before.map(|s| io(s, Default::default())),
