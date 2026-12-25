@@ -768,8 +768,7 @@ impl Qwen35 {
         for layer in &mut self.layers {
             for (name, attention) in [("input_layernorm", true), ("post_attention_layernorm", false)] {
                 let key = format!("{}.{name}", layer.base);
-                let normalized = rows.iter().map(|x| norm(c, &key, x, self.eps, self.offset))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let normalized = crate::qwen::norm_rows(c, &key, &rows, self.eps, self.offset)?;
                 let inputs: Vec<_> = normalized.iter().map(Vec::as_slice).collect();
                 let updates = if attention {
                     layer.attend_dense_span(c, &inputs, pos, self.offset)?
@@ -806,8 +805,28 @@ impl Qwen35 {
 }
 
 #[cfg(test)]
-mod m3_tests {
-    use super::gate_q2_shape;
+pub(crate) mod m3_tests {
+    use super::{Checkpoint, Qwen35, gate_q2_shape};
+
+    // Use the two-layer Metal fixture from qwen::tests. Avoid process-global
+    // environment changes when running the suite in parallel.
+    pub(crate) fn compare_dense_fallback(c: &Checkpoint) {
+        let mut serial = Qwen35::new(c).unwrap();
+        let mut batched = Qwen35::new(c).unwrap();
+        assert!(serial.gpu.is_none() && batched.gpu.is_none());
+        serial.batch_dense = false;
+        batched.batch_dense = true;
+        let ids = [0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0];
+        let before = c.metal_waits();
+        let expected = serial.forward_chunk(c, &ids, 0, false, None).unwrap().0;
+        let middle = c.metal_waits();
+        let actual = batched.forward_chunk(c, &ids, 0, false, None).unwrap().0;
+        assert!(c.metal_waits() - middle < middle - before);
+        assert_eq!(expected.len(), actual.len());
+        assert!(expected.iter().zip(actual).all(|(a, b)| (a - b).abs() < 1e-5));
+        let next = |model: &mut Qwen35| model.forward_chunk(c, &[1], ids.len(), false, None).unwrap().0;
+        assert!(next(&mut serial).iter().zip(next(&mut batched)).all(|(a, b)| (a - b).abs() < 1e-5));
+    }
 
     #[test]
     fn gate_requires_exact_dimensions_and_full_simd_groups() {

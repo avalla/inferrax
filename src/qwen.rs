@@ -83,6 +83,18 @@ pub(crate) fn norm(c: &Checkpoint, name: &str, x: &[f32], eps: f32, offset: f32)
     Ok(y)
 }
 
+pub(crate) fn norm_rows(
+    c: &Checkpoint, name: &str, xs: &[Vec<f32>], eps: f32, offset: f32,
+) -> Result<Vec<Vec<f32>>, String> {
+    let weights = c.cached_values(&format!("{name}.weight"))?;
+    let mut rows = xs.to_vec();
+    for row in &mut rows {
+        width(name, &weights, row.len())?;
+        rms(row, &weights, eps, offset);
+    }
+    Ok(rows)
+}
+
 impl Layer {
     pub(crate) fn new(c: &Checkpoint, model: &str, index: usize) -> Result<Self, String> {
         let base = format!("{model}.layers.{index}");
@@ -1082,6 +1094,7 @@ mod tests {
         // SAFETY: this test owns the only copy and does not change it during inference.
         let c = unsafe { Checkpoint::open(&dir) }.unwrap();
         let mut decoder = c.decoder().unwrap();
+        crate::qwen35::m3_tests::compare_dense_fallback(&c);
         // Uniform attention over cached values [1] then [1,0], gates both 1/2.
         for (token, y) in [(0, [1.5,0.5]), (1, [0.25,1.25])] {
             let logits = decoder.step(token).unwrap();
