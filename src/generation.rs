@@ -273,49 +273,29 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     let prefill_waits = model.metal_waits();
     let (ordered_before, quads_before) = model.q2_grids();
     let after_prefill = model.expert_stats();
+    let io_before = model.expert_io_stats();
+    let ple_before = decoder.ple_stats();
     let first = Instant::now();
     let mut generated = vec![token];
 
     // Live incremental streaming to stdout when running `generate` on a TTY.
     let live_stream = cmd == "generate" && io::stdout().is_terminal();
-    let mut emitted_bytes = 0usize;
-    let flush_live = |tok: &Tokenizer, ids: &[u32], emitted: &mut usize, eof: bool| -> Result<(), String> {
-        let full = decode(tok, ids)?;
-        if full.len() > *emitted {
-            let delta = &full[*emitted..];
-            let safe_end = if !eof && delta.ends_with('\u{FFFD}') {
-                delta
-                    .char_indices()
-                    .rev()
-                    .find(|&(_, ch)| ch != '\u{FFFD}')
-                    .map(|(i, ch)| i + ch.len_utf8())
-                    .unwrap_or(0)
-            } else {
-                delta.len()
-            };
-            if safe_end > 0 {
-                let mut out = io::stdout();
-                let _ = out.write_all(delta[..safe_end].as_bytes());
-                let _ = out.flush();
-                *emitted += safe_end;
+    let mut stream = inferrax::TokenStream::default();
+    let mut emit = |id| -> Result<(), String> {
+        if let Some(tok) = t.as_ref().filter(|_| live_stream) {
+            if let Some(piece) = stream.push(tok, id)? {
+                let mut out = io::stdout().lock();
+                out.write_all(piece.as_bytes()).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
             }
         }
         Ok(())
     };
-    if live_stream {
-        if let Some(tok) = &t {
-            flush_live(tok, &generated, &mut emitted_bytes, false)?;
-        }
-    }
+    emit(token)?;
 
     while generated.len() < count && !model.is_eos(token) {
         token = decoder.greedy(&[token])?;
         generated.push(token);
-        if live_stream {
-            if let Some(tok) = &t {
-                flush_live(tok, &generated, &mut emitted_bytes, false)?;
-            }
-        }
+        emit(token)?;
     }
     let end = Instant::now();
     let Some(t) = t else {
@@ -324,8 +304,7 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     };
     if cmd != "bench-decode" {
         if live_stream {
-            flush_live(&t, &generated, &mut emitted_bytes, true)?;
-            println!();
+            println!("{}", stream.finish(&t)?);
             let err_st = ui::Style::stderr();
             if err_st.tty {
                 let steps = generated.len().saturating_sub(1);
@@ -357,6 +336,17 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     let steps = generated.len() - 1;
     let decode_secs = (end - first).as_secs_f64();
     let (ordered, quads) = model.q2_grids();
+    let mem = model.memory_stats();
+    let ple_after = decoder.ple_stats();
+    let ple = |[hits, misses, replacements]: [u64; 3]| json!({
+        "hits": hits, "misses": misses, "replacements": replacements,
+    });
+    let io = |s: inferrax::ExpertIoStats, prev: inferrax::ExpertIoStats| json!({
+        "workers": s.workers, "depth": s.depth,
+        "reads": s.reads.saturating_sub(prev.reads),
+        "read_ms": s.read_ns.saturating_sub(prev.read_ns) as f64 / 1e6,
+        "resolve_ms": s.resolve_ns.saturating_sub(prev.resolve_ns) as f64 / 1e6,
+    });
     let prefill = (prefilled - ready).as_secs_f64();
     let cache = model.expert_stats().map(|s| {
         json!({
@@ -368,6 +358,14 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
         "{}",
         json!({
             "setup_ms": (ready - start).as_secs_f64() * 1000.,
+            "memory": {
+                "footprint_bytes": mem.phys_footprint_bytes, "peak_bytes": mem.phys_footprint_peak_bytes,
+                "rss_peak_bytes": mem.rss_peak_bytes, "metal_bytes": mem.metal_allocated_bytes,
+            },
+            "ple_prefill": ple(ple_before),
+            "ple_decode": ple(std::array::from_fn(|i| ple_after[i].saturating_sub(ple_before[i]))),
+            "io_prefill": io_before.map(|s| io(s, Default::default())),
+            "io_decode": io_before.zip(model.expert_io_stats()).map(|(a, b)| io(b, a)),
             "q2_grids": {
                 "prefill_ordered": ordered_before, "prefill_quads": quads_before,
                 "decode_ordered": ordered - ordered_before, "decode_quads": quads - quads_before,

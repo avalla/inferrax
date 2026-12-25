@@ -28,8 +28,21 @@ pub struct ExpertStats {
     pub resident_bytes: usize,
 }
 
+/// Counts logical contiguous reads. Timings are cumulative and may overlap
+/// across workers. resolve_ns is time spent receiving pending payloads.
+#[derive(Debug, Copy, Clone, Default)]
+pub struct ExpertIoStats {
+    pub reads: u64,
+    pub read_ns: u64,
+    pub resolve_ns: u64,
+    pub workers: usize,
+    pub depth: usize,
+}
+
 #[derive(Default)]
 struct Shared {
+    reads: AtomicU64,
+    read_ns: AtomicU64,
     stopping: AtomicBool,
     bytes_read: AtomicUsize,
     resident: AtomicUsize,
@@ -125,6 +138,8 @@ pub(crate) struct ExpertCache {
     workers: Vec<JoinHandle<()>>,
     shared: Arc<Shared>,
     counters: ExpertStats,
+    resolve_ns: u64,
+    pub(crate) depth: usize,
     resume_at_hit: usize,
     slab_bytes: usize,
     slabs: Vec<Arc<Slab>>,
@@ -151,6 +166,8 @@ impl ExpertCache {
         } else {
             1
         };
+        let n_workers = crate::env_count("INFERRAX_IO_THREADS", n_workers, 1..=16)?;
+        let depth = crate::env_count("INFERRAX_IO_DEPTH", 64, 1..=128)?;
         let mut workers = Vec::with_capacity(n_workers);
         for wi in 0..n_workers {
             let worker_shared = shared.clone();
@@ -185,7 +202,7 @@ impl ExpertCache {
             index: HashMap::new(), ready_addrs: HashMap::new(), ready_slots: HashMap::new(),
             entries: Vec::new(), lru: Vec::new(), free: Vec::new(),
             queues: [Queue::default(), Queue::default()], budget, reserved: 0,
-            file_count, sender: Some(sender), workers, shared,
+            file_count, sender: Some(sender), workers, shared, depth, resolve_ns: 0,
             counters: ExpertStats::default(), resume_at_hit: 0,
             slab_bytes, slabs: Vec::new(), slab_handles: Vec::new(),
             slab_cursors: Vec::new(), slab_live: Vec::new(),
@@ -747,6 +764,14 @@ impl ExpertCache {
         self.append(slot);
     }
 
+    pub(crate) fn io_stats(&self) -> ExpertIoStats {
+        ExpertIoStats {
+            reads: self.shared.reads.load(Ordering::Relaxed),
+            read_ns: self.shared.read_ns.load(Ordering::Relaxed),
+            resolve_ns: self.resolve_ns, workers: self.workers.len(), depth: self.depth,
+        }
+    }
+
     pub(crate) fn stats(&self) -> ExpertStats {
         ExpertStats {
             bytes_read: self.shared.bytes_read.load(Ordering::Relaxed),
@@ -787,7 +812,9 @@ impl ExpertCache {
     fn resolve(&mut self, slot: usize) -> Result<(), String> {
         let entry = self.entries[slot].as_mut().unwrap();
         if let State::Pending(receiver) = &entry.state {
+            let start = std::time::Instant::now();
             let result = receiver.recv().unwrap_or_else(|_| Err("expert reader disconnected".into()));
+            self.resolve_ns = self.resolve_ns.saturating_add(start.elapsed().as_nanos() as u64);
             entry.state = match result {
                 Ok(data) => {
                     if entry.expert < MAX_RESIDENT_EXPERTS {
@@ -891,13 +918,26 @@ fn read_job(files: &[File], job: &mut Job, shared: &Shared) -> Loaded {
         Payload::Metal(buffer) => buffer.bytes_mut(),
     };
     let mut cursor = 0;
-    for (file, range) in &job.ranges {
+    // Decide the direct Metal layout before combining reads. Never reorder
+    // planes, read across gaps, or join different files at equal offsets.
+    let mut ranges = job.ranges.iter().peekable();
+    while let Some((file, range)) = ranges.next() {
         if shared.stopping.load(Ordering::Relaxed) {
             return Err("expert reader shutting down".into());
         }
-        let len = range.end - range.start;
+        let mut end = range.end;
+        while let Some((next_file, next)) = ranges.peek().copied() {
+            if file != next_file || next.start != end { break; }
+            end = next.end;
+            ranges.next();
+        }
+        let len = end - range.start;
+        if len == 0 { continue; }
+        let start = std::time::Instant::now();
         files[*file].read_exact_at(&mut data[cursor..cursor + len], range.start as u64)
             .map_err(|error| format!("read file {file} at {} ({len} bytes): {error}", range.start))?;
+        shared.read_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        shared.reads.fetch_add(1, Ordering::Relaxed);
         shared.bytes_read.fetch_add(len, Ordering::Relaxed);
         cursor += len;
     }
@@ -967,8 +1007,19 @@ mod tests {
         assert_eq!(cache.stats().hits, 1);
         assert_eq!(cache.stats().bytes_read, 12);
         assert_eq!(cache.stats().resident_bytes, 12);
+        assert_eq!(cache.io_stats().reads, 2);
         assert!(cache.get("layer", 8).unwrap().is_none());
         assert!(cache.get("other", 7).unwrap().is_none());
+    }
+
+    #[test]
+    fn coalescing_preserves_gaps_shard_boundaries_and_plane_order() {
+        let mut cache = ExpertCache::new(vec![input(b"abcdefgh"), input(b"ABCDEFGH")], 64).unwrap();
+        cache.prefetch("w", 0, vec![(0, 0..2), (1, 2..4), (1, 6..8), (1, 0..1), (1, 1..3)]).unwrap();
+        let data = cache.get("w", 0).unwrap().unwrap();
+        assert_eq!(&**data, b"abCDGHABC");
+        assert_eq!(cache.io_stats().reads, 4);
+        assert_eq!(cache.stats().bytes_read, 9);
     }
 
     #[test]

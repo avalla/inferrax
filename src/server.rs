@@ -378,12 +378,6 @@ impl ChatTokenizer {
             .map_err(|e| format!("encoding text: {e}"))
     }
 
-    fn decode_ids(&self, ids: &[u32]) -> Result<String, String> {
-        self.tokenizer
-            .decode(ids, false)
-            .map_err(|e| format!("decoding tokens: {e}"))
-    }
-
     fn is_eos(&self, id: u32) -> bool {
         self.eos_ids.contains(&id)
             || self.im_end == Some(id)
@@ -1080,8 +1074,7 @@ enum OutputChunk {
 }
 
 struct StreamParser {
-    all_ids: Vec<u32>,
-    emitted_bytes: usize,
+    stream: crate::TokenStream,
     pending_text: String,
     stop_sequences: Vec<String>,
     matched_stop: Option<String>,
@@ -1109,8 +1102,7 @@ impl StreamParser {
         parse_tags: bool,
     ) -> Self {
         Self {
-            all_ids: Vec::new(),
-            emitted_bytes: 0,
+            stream: crate::TokenStream::default(),
             pending_text: String::new(),
             stop_sequences: stop_sequences
                 .into_iter()
@@ -1141,38 +1133,14 @@ impl StreamParser {
         id: u32,
         out: &mut Vec<OutputChunk>,
     ) -> Result<bool, String> {
-        self.all_ids.push(id);
-        let decoded = tok.decode_ids(&self.all_ids)?;
-        if decoded.len() > self.emitted_bytes {
-            let delta = &decoded[self.emitted_bytes..];
-            // Hold back trailing U+FFFD replacement bytes until the next token finishes UTF-8.
-            if delta.ends_with('\u{FFFD}') {
-                let safe_end = delta
-                    .char_indices()
-                    .rev()
-                    .find(|&(_, ch)| ch != '\u{FFFD}')
-                    .map(|(i, ch)| i + ch.len_utf8())
-                    .unwrap_or(0);
-                if safe_end > 0 {
-                    self.pending_text.push_str(&delta[..safe_end]);
-                    self.emitted_bytes += safe_end;
-                }
-            } else {
-                self.pending_text.push_str(delta);
-                self.emitted_bytes = decoded.len();
-            }
+        if let Some(text) = self.stream.push(&tok.tokenizer, id)? {
+            self.pending_text.push_str(&text);
         }
         Ok(self.drain(false, out))
     }
 
     fn finish(&mut self, tok: &ChatTokenizer, out: &mut Vec<OutputChunk>) -> Result<(), String> {
-        if !self.all_ids.is_empty() {
-            let decoded = tok.decode_ids(&self.all_ids)?;
-            if decoded.len() > self.emitted_bytes {
-                self.pending_text.push_str(&decoded[self.emitted_bytes..]);
-                self.emitted_bytes = decoded.len();
-            }
-        }
+        self.pending_text.push_str(&self.stream.finish(&tok.tokenizer)?);
         let _ = self.drain(true, out);
         Ok(())
     }

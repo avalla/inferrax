@@ -206,6 +206,15 @@ impl Decoder<'_> {
         Self::verify_chunks(&mut [(self, &tokens)]).pop().ok_or("missing verification result")?.map(|(ids, _, _)| ids)
     }
 
+    /// Cumulative PLE row cache hits, misses and replacements, shared by
+    /// decoders from the same template. All zero when caching is disabled.
+    pub fn ple_stats(&self) -> [u64; 3] {
+        match &self.state {
+            State::Qwen4(s) => s.ple_stats(),
+            _ => [0; 3],
+        }
+    }
+
     pub(crate) fn can_verify(&mut self) -> bool {
         match &mut self.state {
             State::Qwen4(s) => s.can_verify(),
