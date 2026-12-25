@@ -17,7 +17,7 @@ class Tuning(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.model = self.root / "LLMs" / "publisher" / "Bonsai 2bit"
         self.model.mkdir(parents=True)
         self.hw = {"chip": "test M3 Pro", "ram_mib": 18432}
