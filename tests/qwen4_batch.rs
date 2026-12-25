@@ -334,6 +334,74 @@ fn reference(c: &Checkpoint, prompt: &[u32], count: usize) -> Vec<u32> {
     result
 }
 
+// Rewrite a fixture in the layout of mlx-lm#2141: injection rows appended to the
+// mix-down, `1 + w` norms and one n-gram table per head without hash constants.
+fn to_mlx_lm_layout(dir: &std::path::Path) {
+    let path = dir.join("model.safetensors");
+    let bytes = fs::read(&path).unwrap();
+    let source = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+    let raw = |name: &str| source.tensor(name).unwrap().data().to_vec();
+    let mut shard = Shard { extra_layers: 0, ..Shard::default() };
+    for (name, tensor) in source.tensors() {
+        let (mut name, mut data, mut shape) = (name, tensor.data().to_vec(), tensor.shape().to_vec());
+        if name.contains("block_inject_weight") || name.contains("layer_multipliers") || name.contains("ngram_heads_") {
+            continue;
+        }
+        let inject = name.replace("input_mix_weight_down", "block_inject_weight");
+        if inject != name && source.tensor(&inject).is_ok() {
+            data.extend(raw(&inject));
+            shape[0] += 4;
+        }
+        if ["q_norm.", "k_norm.", "hc_norm.", "norm_key.", "norm_query.", "norm_conv."].iter().any(|n| name.contains(n)) {
+            data = data.chunks_exact(4).flat_map(|b| (1. + f32::from_le_bytes(b.try_into().unwrap())).to_le_bytes()).collect();
+        }
+        name = name.replace("ngram_embedding.shards.0.", "ngram_embedding.0.");
+        // `add` restores the common prefix. Avoid its layer duplication.
+        let start = shard.data.len();
+        shard.data.extend_from_slice(&data);
+        shard.header.insert(name, json!({
+            "dtype":format!("{:?}", tensor.dtype()), "shape":shape, "data_offsets":[start,shard.data.len()]
+        }));
+    }
+    fs::write(path, shard.bytes()).unwrap();
+}
+
+#[test]
+fn qwen4_mlx_lm_layout_matches_the_original_tensors_exactly() {
+    // Rebuilt for vocab 4, seed 1234 and the first PLE layer.
+    let constants = [1121187866477644379i64, 539857774922714043];
+    let build = |converted: bool| {
+        let fixture = Fixture::new(true);
+        let config = fixture.0.join("config.json");
+        let mut json: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        let text = json["text_config"].as_object_mut().unwrap();
+        text.insert("ple_layer_ids".into(), json!([1]));
+        text.insert("ngram_vocab_size_base".into(), json!(7));
+        text.insert("hc_lowrank".into(), json!(2));
+        fs::write(&config, json.to_string()).unwrap();
+        let path = fixture.0.join("model.safetensors");
+        let mut bytes = fs::read(&path).unwrap();
+        let old: Vec<u8> = [1i64, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let new: Vec<u8> = constants.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let at = bytes.windows(old.len()).position(|w| w == old).unwrap();
+        for at in std::iter::successors(Some(at), |&p| bytes[p + 1..].windows(old.len())
+            .position(|w| w == old).map(|q| p + 1 + q)).collect::<Vec<_>>() {
+            bytes[at..at + new.len()].copy_from_slice(&new);
+        }
+        fs::write(&path, bytes).unwrap();
+        if converted { to_mlx_lm_layout(&fixture.0); }
+        fixture
+    };
+    let (original, converted) = (build(false), build(true));
+    let (a, b) = (original.open(), converted.open());
+    assert!(!b.has("language_model.model.layers.0.ple.ple_embedding.layer_multipliers"));
+    assert_eq!(b.shape("language_model.model.layers.0.attn_hyper_connection.block_inject_weight.weight").unwrap(), [4, 8]);
+    let (mut x, mut y) = (a.decoder().unwrap(), b.decoder().unwrap());
+    let prompt = [0, 1, 1, 0, 3, 1, 0, 1, 1];
+    assert_eq!(x.prefill(&prompt).unwrap(), y.prefill(&prompt).unwrap());
+    for token in [1, 0, 3, 0, 1] { assert_eq!(x.step(token).unwrap(), y.step(token).unwrap()); }
+}
+
 #[test]
 fn qwen4_single_prompt_batches_across_tiles_with_exact_continuation() {
     let prompt = [0,1,1,0,0,1,0,1, 1,0,0,1,1,0,1,0, 0];

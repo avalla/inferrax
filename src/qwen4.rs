@@ -137,13 +137,21 @@ struct PleMeta {
     norm_conv_id: Option<usize>,
     conv_w_name: String,
     conv_w_id: Option<usize>,
-    rows_per_shard: usize,
+    shard_starts: Vec<usize>,
     head_dim: usize,
     embed_dim: usize,
     kernel: usize,
     dilation: usize,
     ring_cap: usize,
     cached_binding: std::cell::Cell<Option<(u64, u64, CachedPleBindings)>>,
+}
+
+impl PleMeta {
+    /// Shard index and shard-local row of a global table row.
+    fn locate(&self, row: usize) -> (usize, usize) {
+        let shard = self.shard_starts.partition_point(|&start| start <= row) - 1;
+        (shard, row - self.shard_starts[shard])
+    }
 }
 
 struct Ple {
@@ -258,6 +266,7 @@ impl Qwen4 {
         let mut layers = Vec::with_capacity(count);
         let mut has_qsa_indexer = false;
         let mut has_gqa = false;
+        let ple_ids = cfg["ple_layer_ids"].as_array();
         for (i, enabled) in ple_layers(cfg, count)?.into_iter().enumerate() {
             let block = qwen::Layer::new(c, model_prefix, i)?;
             if !block.is_linear() {
@@ -267,7 +276,10 @@ impl Qwen4 {
                 }
             }
             let ple = if enabled {
-                Some(Ple::new(c, &format!("{}.ple", block.base), channels, vocab)?)
+                // `ple_layers` validated the one-based ids. Their order seeds the hashes.
+                let order = ple_ids.and_then(|ids| ids.iter().position(|id| id.as_u64() == Some(i as u64 + 1)))
+                    .ok_or("invalid Qwen4 ple_layer_ids")?;
+                Some(Ple::new(c, &format!("{}.ple", block.base), channels, vocab, order)?)
             } else { None };
             let base = &block.base;
             let route_names = [
@@ -1240,7 +1252,7 @@ impl Layer {
 }
 
 impl Ple {
-    fn new(c: &Checkpoint, base: &str, channels: usize, vocab: u32) -> Result<Self, String> {
+    fn new(c: &Checkpoint, base: &str, channels: usize, vocab: u32, order: usize) -> Result<Self, String> {
         let cfg = c.text();
         let eos = &cfg["eos_token_id"];
         let eos = eos.get(0).unwrap_or(eos).as_u64().and_then(|v| u32::try_from(v).ok())
@@ -1249,13 +1261,21 @@ impl Ple {
         let heads = dim(cfg, "heads_per_ngram")?;
         let embed = dim(cfg, "ple_embed_dim")?;
         let read = |key| c.integers(&format!("{base}.ple_embedding.{key}"));
-        let mults = read("layer_multipliers")?;
-        let sizes = read("ngram_heads_vocab_sizes")?;
+        // mlx-lm drops the derived hash constants and keeps one table per head.
+        let per_head = !c.has(&format!("{base}.ple_embedding.layer_multipliers"));
+        let (mults, sizes, offsets) = if per_head {
+            let seed = if cfg["seed"].is_null() { 1234 } else {
+                cfg["seed"].as_u64().ok_or("invalid Qwen4 n-gram seed")?
+            };
+            math::ngram_constants(vocab, n, heads, dim(cfg, "ngram_vocab_size_base")?, order, seed)?
+        } else {
+            (read("layer_multipliers")?, read("ngram_heads_vocab_sizes")?, read("ngram_heads_offsets")?)
+        };
         if mults.len() != n || sizes.is_empty() || !embed.is_multiple_of(sizes.len()) {
             return Err(format!("invalid {base} n-gram dimensions"));
         }
         let head_dim = embed / sizes.len();
-        let ngrams = NGrams::new(vocab, eos, heads, mults, sizes, read("ngram_heads_offsets")?)?;
+        let ngrams = NGrams::new(vocab, eos, heads, mults, sizes.clone(), offsets.clone())?;
 
         // The original table is padded at its end, then split into equal row
         // shards, not by head. Fetch just the selected rows at decode time.
@@ -1265,19 +1285,27 @@ impl Ple {
         } else {
             format!("{base}.ple_embedding.ngram_embedding")
         };
-        let parts = dim(cfg, "split_ngram_parts")?;
+        let parts = if per_head { sizes.len() } else { dim(cfg, "split_ngram_parts")? };
         let shape = c.shape(&format!("{table}.0.weight"))?;
-        if shape.len() != 2 || shape[0] == 0 || shape[0].checked_mul(parts).is_none_or(|rows| rows < ngrams.total_rows()) {
+        if shape.len() != 2 || shape[0] == 0
+            || !per_head && shape[0].checked_mul(parts).is_none_or(|rows| rows < ngrams.total_rows())
+        {
             return Err(format!("invalid {table} dimensions"));
         }
         let mut shard_names = Vec::with_capacity(parts);
-        shard_names.push(format!("{table}.0"));
-        for i in 1..parts {
-            if c.shape(&format!("{table}.{i}.weight"))? != shape {
+        for i in 0..parts {
+            // The exact prime row counts also validate the rebuilt constants.
+            let rows = if per_head { sizes[i] as usize } else { shape[0] };
+            if c.shape(&format!("{table}.{i}.weight"))? != [rows, shape[1]] {
                 return Err(format!("inconsistent {table}.{i} dimensions"));
             }
             shard_names.push(format!("{table}.{i}"));
         }
+        let shard_starts = if per_head {
+            offsets.iter().map(|&o| o as usize).collect()
+        } else {
+            (0..parts).map(|i| i * shape[0]).collect()
+        };
         let kernel = dim(cfg, "ple_conv_kernel_size")?;
         let conv_w_name = format!("{base}.conv1d.weight");
         if c.shape(&conv_w_name)? != [channels, kernel, 1] || (kernel - 1).checked_mul(n).is_none() {
@@ -1312,7 +1340,7 @@ impl Ple {
                 norm_conv_name,
                 conv_w_id: c.entry_id(&conv_w_name),
                 conv_w_name,
-                rows_per_shard: shape[0],
+                shard_starts,
                 head_dim,
                 embed_dim: embed,
                 kernel,
@@ -1387,11 +1415,11 @@ impl Ple {
             if cache.as_mut().is_some_and(|r| r.append(row, embeds)) {
                 continue;
             }
-            let s_idx = row / m.rows_per_shard;
+            let (s_idx, local) = m.locate(row);
             let shard = &m.shard_names[s_idx];
             let len = match m.shard_ids[s_idx] {
-                Some(id) => c.row_into_by_id(id, shard, row % m.rows_per_shard, embeds)?,
-                None => c.row_into(shard, row % m.rows_per_shard, embeds)?,
+                Some(id) => c.row_into_by_id(id, shard, local, embeds)?,
+                None => c.row_into(shard, local, embeds)?,
             };
             if len != m.head_dim { return Err(format!("invalid {shard} head width")); }
             if let Some(r) = &mut cache {

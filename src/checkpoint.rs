@@ -17,6 +17,8 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod qwen4_mlx;
+
 static NEXT_SHARED_ID: AtomicU64 = AtomicU64::new(1);
 
 struct Entry {
@@ -29,6 +31,8 @@ struct Entry {
     packed: OnceCell<Packed>,
     quant_meta: OnceCell<(QuantFormat, f32)>,
     decoded: OnceCell<Box<[f32]>>,
+    // The file stores `1 + w` for a norm whose kernels expect `w`.
+    folded: bool,
 }
 
 struct NativeQuantLayout {
@@ -209,7 +213,7 @@ impl Checkpoint {
                     shard: shards.len(), range: start..start + data.len(),
                     dtype: tensor.dtype(), shape: tensor.shape().to_vec(), packed: OnceCell::new(),
                     quant_meta: OnceCell::new(), native_quant: OnceCell::new(),
-                    affine: OnceCell::new(), decoded: OnceCell::new(),
+                    affine: OnceCell::new(), decoded: OnceCell::new(), folded: false,
                 };
                 let idx = entries.len();
                 if entry_index.insert(name.clone(), idx).is_some() {
@@ -224,6 +228,7 @@ impl Checkpoint {
         if entries.is_empty() || (!mapping.is_empty() && mapping.len() != entries.len()) {
             return Err("missing tensor(s) in SafeTensors checkpoint".into());
         }
+        qwen4_mlx::adapt(&config, &mut entries, &mut entry_index, &mut entry_names)?;
         let prism = (config["model_type"] == "prism_hadamard_qwen35")
             .then(|| Prism::load(dir)).transpose()?;
         let generation = dir.join("generation_config.json");
@@ -529,12 +534,22 @@ impl Checkpoint {
 
     pub(crate) fn values(&self, name: &str) -> Result<Vec<f32>, String> {
         let t = self.entry(name)?;
-        floats(t.dtype, self.data(t)).map_err(|e| format!("{name}: {e}"))
+        self.decode(t).map_err(|e| format!("{name}: {e}"))
+    }
+
+    fn decode(&self, t: &Entry) -> Result<Vec<f32>, String> {
+        let mut values = floats(t.dtype, self.data(t))?;
+        if t.folded {
+            // Exact in F32 for BF16 inputs at the magnitudes of norm weights, so
+            // the kernels' later `1 + w` restores the stored value.
+            for v in &mut values { *v -= 1.0; }
+        }
+        Ok(values)
     }
 
     fn cached_values_entry<'a>(&'a self, entry: &'a Entry, name: &str) -> Result<Cow<'a, [f32]>, String> {
         if let Some(weights) = entry.decoded.get() { return Ok(Cow::Borrowed(weights)); }
-        let weights = floats(entry.dtype, self.data(entry)).map_err(|e| format!("{name}: {e}"))?;
+        let weights = self.decode(entry).map_err(|e| format!("{name}: {e}"))?;
         let bytes = std::mem::size_of_val(weights.as_slice());
         let used = self.shared_used.get();
         if bytes > self.shared_budget - used || bytes == 0 { return Ok(Cow::Owned(weights)); }
