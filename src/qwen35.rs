@@ -116,7 +116,8 @@ fn check_q2_g128_packed(c: &Checkpoint, base: &str) -> Result<Option<(usize, Str
     let Some(id) = c.entry_id(&format!("{base}.weight")) else { fallback!(c, base) };
     let m = c.projection_matrix_by_id(id, base)?;
     if m.packed.is_none() || !m.rows.is_multiple_of(4) {
-        fallback!(c, base);
+        fallback!(c, format_args!("{} rows={} width={} packed={} affine={:?}", base,
+            m.rows, m.width, m.packed.is_some(), m.affine.map(|q| (q.bits, q.group, q.dtype))));
     }
     if m.quant.is_some() && m.width.is_multiple_of(256) {
         return Ok(Some((id, base.to_owned())));
@@ -125,7 +126,8 @@ fn check_q2_g128_packed(c: &Checkpoint, base: &str) -> Result<Option<(usize, Str
     if q.bits != 2 || q.group != 128 || !matches!(q.dtype, Dtype::F16 | Dtype::BF16)
         || !m.width.is_multiple_of(1024)
     {
-        fallback!(c, base);
+        fallback!(c, format_args!("{} rows={} width={} packed={} affine={:?}", base,
+            m.rows, m.width, m.packed.is_some(), m.affine.map(|q| (q.bits, q.group, q.dtype))));
     }
     Ok(Some((id, base.to_owned())))
 }
@@ -154,7 +156,8 @@ fn check_gate(c: &Checkpoint, base: &str, heads: usize, hidden: usize, allow_q2:
     if m.affine.is_some() || !matches!(m.dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16)
         || !m.width.is_multiple_of(512) || m.packed.is_none()
     {
-        fallback!(c, base);
+        fallback!(c, format_args!("{} rows={} width={} packed={} affine={:?}", base,
+            m.rows, m.width, m.packed.is_some(), m.affine.map(|q| (q.bits, q.group, q.dtype))));
     }
     Ok(Some((id, base.to_owned())))
 }
@@ -247,29 +250,29 @@ impl GpuQwen35 {
         hidden: usize,
     ) -> Result<Option<Self>, String> {
         if std::env::var_os("EMLX_Q35_CPU").is_some() || c.shared_budget() == 0 {
-            fallback!(c, "resident path unavailable");
+            fallback!(c, "EMLX_Q35_CPU set or shared cache disabled");
         }
         if cpu_layers.is_empty() || cpu_layers.len() > 128
             || cpu_layers.iter().any(|l| l.mlp.is_routed())
         {
-            fallback!(c, "resident path unavailable");
+            fallback!(c, "unsupported layer count or routed MLP");
         }
         let cfg = c.text();
-        let Ok(inter) = dim(cfg, "intermediate_size") else { fallback!(c, "resident path unavailable") };
-        let Ok(vocab) = dim(cfg, "vocab_size") else { fallback!(c, "resident path unavailable") };
-        let Ok(nq) = dim(cfg, "num_attention_heads") else { fallback!(c, "resident path unavailable") };
-        let Ok(nk) = dim(cfg, "num_key_value_heads") else { fallback!(c, "resident path unavailable") };
+        let Ok(inter) = dim(cfg, "intermediate_size") else { fallback!(c, "intermediate_size") };
+        let Ok(vocab) = dim(cfg, "vocab_size") else { fallback!(c, "vocab_size") };
+        let Ok(nq) = dim(cfg, "num_attention_heads") else { fallback!(c, "num_attention_heads") };
+        let Ok(nk) = dim(cfg, "num_key_value_heads") else { fallback!(c, "num_key_value_heads") };
         let head_dim = if cfg["head_dim"].is_null() {
             hidden / nq
         } else {
-            let Ok(v) = dim(cfg, "head_dim") else { fallback!(c, "resident path unavailable") };
+            let Ok(v) = dim(cfg, "head_dim") else { fallback!(c, "head_dim") };
             v
         };
-        let Ok(linear_nk) = dim(cfg, "linear_num_key_heads") else { fallback!(c, "resident path unavailable") };
-        let Ok(linear_nv) = dim(cfg, "linear_num_value_heads") else { fallback!(c, "resident path unavailable") };
-        let Ok(linear_dk) = dim(cfg, "linear_key_head_dim") else { fallback!(c, "resident path unavailable") };
-        let Ok(linear_dv) = dim(cfg, "linear_value_head_dim") else { fallback!(c, "resident path unavailable") };
-        let Ok(conv_kernel) = dim(cfg, "linear_conv_kernel_dim") else { fallback!(c, "resident path unavailable") };
+        let Ok(linear_nk) = dim(cfg, "linear_num_key_heads") else { fallback!(c, "linear_num_key_heads") };
+        let Ok(linear_nv) = dim(cfg, "linear_num_value_heads") else { fallback!(c, "linear_num_value_heads") };
+        let Ok(linear_dk) = dim(cfg, "linear_key_head_dim") else { fallback!(c, "linear_key_head_dim") };
+        let Ok(linear_dv) = dim(cfg, "linear_value_head_dim") else { fallback!(c, "linear_value_head_dim") };
+        let Ok(conv_kernel) = dim(cfg, "linear_conv_kernel_dim") else { fallback!(c, "linear_conv_kernel_dim") };
         let attn_width = nq * head_dim;
         if attn_width != linear_nv * linear_dv
             || !hidden.is_multiple_of(1024)
@@ -284,7 +287,7 @@ impl GpuQwen35 {
             || cfg["attention_bias"].as_bool().unwrap_or(false)
             || !cfg["attn_output_gate"].as_bool().unwrap_or(true)
         {
-            fallback!(c, "resident path unavailable");
+            fallback!(c, "unsupported attention or MLP dimensions, bias or gating");
         }
         let kind = match &cfg["output_gate_type"] {
             Value::Null => cfg["hidden_act"].as_str(),
@@ -304,18 +307,18 @@ impl GpuQwen35 {
         let rotary = (rope_param("partial_rotary_factor", 0.25) * head_dim as f64) as usize;
 
         let embed_base = format!("{model}.embed_tokens");
-        let Some(embed_id) = c.entry_id(&format!("{embed_base}.weight")) else { fallback!(c, "resident path unavailable") };
-        let Some((head_id, head_base)) = check_q2_g128_packed(c, head)? else { fallback!(c, "resident path unavailable") };
+        let Some(embed_id) = c.entry_id(&format!("{embed_base}.weight")) else { fallback!(c, "missing input embeddings") };
+        let Some((head_id, head_base)) = check_q2_g128_packed(c, head)? else { return Ok(None) };
 
         let (signs_buf, hadamard_block, sign_off_hidden, sign_off_attn, sign_off_inter) =
             if let Some(prism) = c.prism() {
                 let blk = prism.block_size();
                 if !matches!(blk, 512 | 1024 | 2048) {
-                    fallback!(c, "resident path unavailable");
+                    fallback!(c, "unsupported Hadamard block");
                 }
-                let Some(sh) = prism.signs_for(hidden) else { fallback!(c, "resident path unavailable") };
-                let Some(sa) = prism.signs_for(attn_width) else { fallback!(c, "resident path unavailable") };
-                let Some(si) = prism.signs_for(inter) else { fallback!(c, "resident path unavailable") };
+                let Some(sh) = prism.signs_for(hidden) else { fallback!(c, "missing hidden signs") };
+                let Some(sa) = prism.signs_for(attn_width) else { fallback!(c, "missing attention signs") };
+                let Some(si) = prism.signs_for(inter) else { fallback!(c, "missing MLP signs") };
                 let mut all_signs = Vec::with_capacity(sh.len() + sa.len() + si.len());
                 let off_h = 0u32;
                 all_signs.extend_from_slice(sh);
@@ -324,7 +327,7 @@ impl GpuQwen35 {
                 let off_i = all_signs.len() as u32;
                 all_signs.extend_from_slice(si);
                 let Some(buf) = c.cached_aux_f32_buffer("q35.prism.signs", &all_signs)? else {
-                    fallback!(c, "resident path unavailable");
+                    fallback!(c, "sign buffer allocation");
                 };
                 (Some(buf), blk as u32, off_h, off_a, off_i)
             } else {
@@ -338,7 +341,7 @@ impl GpuQwen35 {
             let base = &cl.base;
             let is_linear = cl.is_linear();
             if is_linear && c.has(&format!("{base}.linear_attn.in_proj_qkvz.weight")) {
-                fallback!(c, "resident path unavailable");
+                fallback!(c, "fused in_proj_qkvz");
             }
             let mut aux = Vec::new();
             let input_norm_off = push_aux(&mut aux, c, &format!("{base}.input_layernorm.weight"), hidden)?;
@@ -350,34 +353,34 @@ impl GpuQwen35 {
                 let conv_name = format!("{ab}.conv1d.weight");
                 let sh = c.shape(&conv_name)?;
                 if sh != [channels, conv_kernel, 1] && sh != [channels, 1, conv_kernel] {
-                    fallback!(c, "resident path unavailable");
+                    fallback!(c, "unsupported convolution layout");
                 }
                 let _ = push_aux(&mut aux, c, &conv_name, channels * conv_kernel)?;
                 let _ = push_aux(&mut aux, c, &format!("{ab}.dt_bias"), linear_nv)?;
                 let _ = push_aux(&mut aux, c, &format!("{ab}.A_log"), linear_nv)?;
                 let _ = push_aux(&mut aux, c, &format!("{ab}.norm.weight"), linear_dv)?;
-                let Some(qkv) = check_q2_g128_packed(c, &format!("{ab}.in_proj_qkv"))? else { fallback!(c, "resident path unavailable") };
-                let Some(z) = check_q2_g128_packed(c, &format!("{ab}.in_proj_z"))? else { fallback!(c, "resident path unavailable") };
-                let Some(b) = check_gate(c, &format!("{ab}.in_proj_b"), linear_nv, hidden, m3)? else { fallback!(c, "resident path unavailable") };
-                let Some(a) = check_gate(c, &format!("{ab}.in_proj_a"), linear_nv, hidden, m3)? else { fallback!(c, "resident path unavailable") };
-                let Some(out) = check_q2_g128_packed(c, &format!("{ab}.out_proj"))? else { fallback!(c, "resident path unavailable") };
+                let Some(qkv) = check_q2_g128_packed(c, &format!("{ab}.in_proj_qkv"))? else { return Ok(None) };
+                let Some(z) = check_q2_g128_packed(c, &format!("{ab}.in_proj_z"))? else { return Ok(None) };
+                let Some(b) = check_gate(c, &format!("{ab}.in_proj_b"), linear_nv, hidden, m3)? else { return Ok(None) };
+                let Some(a) = check_gate(c, &format!("{ab}.in_proj_a"), linear_nv, hidden, m3)? else { return Ok(None) };
+                let Some(out) = check_q2_g128_packed(c, &format!("{ab}.out_proj"))? else { return Ok(None) };
                 (qkv, z, b, a, Some(out))
             } else {
                 let ab = format!("{base}.self_attn");
                 let _ = push_aux(&mut aux, c, &format!("{ab}.q_norm.weight"), head_dim)?;
                 let _ = push_aux(&mut aux, c, &format!("{ab}.k_norm.weight"), head_dim)?;
-                let Some(q) = check_q2_g128_packed(c, &format!("{ab}.q_proj"))? else { fallback!(c, "resident path unavailable") };
-                let Some(k) = check_q2_g128_packed(c, &format!("{ab}.k_proj"))? else { fallback!(c, "resident path unavailable") };
-                let Some(v) = check_q2_g128_packed(c, &format!("{ab}.v_proj"))? else { fallback!(c, "resident path unavailable") };
-                let Some(o) = check_q2_g128_packed(c, &format!("{ab}.o_proj"))? else { fallback!(c, "resident path unavailable") };
+                let Some(q) = check_q2_g128_packed(c, &format!("{ab}.q_proj"))? else { return Ok(None) };
+                let Some(k) = check_q2_g128_packed(c, &format!("{ab}.k_proj"))? else { return Ok(None) };
+                let Some(v) = check_q2_g128_packed(c, &format!("{ab}.v_proj"))? else { return Ok(None) };
+                let Some(o) = check_q2_g128_packed(c, &format!("{ab}.o_proj"))? else { return Ok(None) };
                 (q, k, v, o, None)
             };
 
-            let Some(gate_proj) = check_q2_g128_packed(c, &format!("{base}.mlp.gate_proj"))? else { fallback!(c, "resident path unavailable") };
-            let Some(up_proj) = check_q2_g128_packed(c, &format!("{base}.mlp.up_proj"))? else { fallback!(c, "resident path unavailable") };
-            let Some(down_proj) = check_q2_g128_packed(c, &format!("{base}.mlp.down_proj"))? else { fallback!(c, "resident path unavailable") };
+            let Some(gate_proj) = check_q2_g128_packed(c, &format!("{base}.mlp.gate_proj"))? else { return Ok(None) };
+            let Some(up_proj) = check_q2_g128_packed(c, &format!("{base}.mlp.up_proj"))? else { return Ok(None) };
+            let Some(down_proj) = check_q2_g128_packed(c, &format!("{base}.mlp.down_proj"))? else { return Ok(None) };
             let Some(aux_buf) = c.cached_aux_f32_buffer(&format!("q35.aux.layer.{i}"), &aux)? else {
-                fallback!(c, "resident path unavailable");
+                fallback!(c, "layer auxiliary allocation");
             };
             layers.push(GpuQ35Layer {
                 is_linear, aux_buf, state_buf: ptr::null_mut(), qk_slot: 0,
@@ -389,7 +392,7 @@ impl GpuQwen35 {
         let final_norm_vals = c.cached_values(&format!("{model}.norm.weight"))?;
         width("final norm", &final_norm_vals, hidden)?;
         let Some(final_norm_buf) = c.cached_aux_f32_buffer("q35.aux.final_norm", &final_norm_vals)? else {
-            fallback!(c, "resident path unavailable");
+            fallback!(c, "final norm allocation");
         };
         let gpu = c.gpu()?;
         let pool = unsafe { emlx_pool_retain(gpu.handle_ptr()) };
