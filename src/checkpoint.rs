@@ -441,6 +441,11 @@ impl Checkpoint {
         self.gpu.get().map_or(0, Linear::waits)
     }
 
+    /// Generic affine Q2/G128 grids (ordered, quads). Excludes resident model kernels.
+    pub fn q2_grids(&self) -> (u64, u64) {
+        self.gpu.get().map_or((0, 0), Linear::q2_grids)
+    }
+
     /// Metal grids that projected multiple sequences against one weight tile.
     pub fn batched_dispatches(&self) -> u64 {
         self.gpu.get().map_or(0, Linear::batched_dispatches)

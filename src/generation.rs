@@ -265,6 +265,7 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     let logits = decoder.prefill(&tokens)?;
     let prefilled = Instant::now();
     let prefill_waits = model.metal_waits();
+    let (ordered_before, quads_before) = model.q2_grids();
     let mut token = greedy_token(&logits)?;
     let after_prefill = model.expert_stats();
     let first = Instant::now();
@@ -350,6 +351,7 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     // The prefill result supplies the first token; it is not a decode step.
     let steps = generated.len() - 1;
     let decode_secs = (end - first).as_secs_f64();
+    let (ordered, quads) = model.q2_grids();
     let prefill = (prefilled - ready).as_secs_f64();
     let cache = model.expert_stats().map(|s| {
         json!({
@@ -361,6 +363,10 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
         "{}",
         json!({
             "setup_ms": (ready - start).as_secs_f64() * 1000.,
+            "q2_grids": {
+                "prefill_ordered": ordered_before, "prefill_quads": quads_before,
+                "decode_ordered": ordered - ordered_before, "decode_quads": quads - quads_before,
+            },
             "prompt_ids": tokens, "output_ids": generated, "text": output,
             "prefill_ms": prefill * 1000., "prefill_tok_s": tokens.len() as f64 / prefill,
             "ttft_ms": (first - ready).as_secs_f64() * 1000.,

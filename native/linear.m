@@ -20,6 +20,10 @@ typedef struct {
 } Layout;
 
 typedef struct {
+    uint32_t cols, rows, count, fmt;
+} Q35ProjShape;
+
+typedef struct {
     Layout layout;
     size_t rows;
     const float *x;
@@ -148,6 +152,8 @@ static void report(char *error, size_t capacity, NSString *message) {
     id<MTLBuffer> staging;
     uint64_t waits;
     uint64_t batched_dispatches;
+    id<MTLComputePipelineState> q2_ordered, q2_quads;
+    uint64_t q2_ordered_grids, q2_quad_grids;
 }
 @end
 @implementation EmlxLinear
@@ -667,6 +673,88 @@ static bool ensure_staging(EmlxLinear *linear, char *error, size_t capacity) {
     return false;
 }
 
+// Opt in per Linear, so tests and the normal runtime need no global
+// mutation. Both pipelines use the regular (safe math) Metal library.
+bool emlx_linear_enable_q2(void *handle, bool quads, char *error, size_t capacity) {
+    @autoreleasepool {
+        EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+        NSError *issue = nil;
+        id<MTLFunction> fn = [linear->library newFunctionWithName:@"affine_q2_g128"];
+        id<MTLComputePipelineState> ordered = fn
+            ? [linear->queue.device newComputePipelineStateWithFunction:fn error:&issue] : nil;
+        if (!ordered || ordered.threadExecutionWidth != SimdWidth ||
+            ordered.maxTotalThreadsPerThreadgroup < SimdWidth) {
+            report(error, capacity, issue.localizedDescription ?: @"Could not initialize affine_q2_g128");
+            return false;
+        }
+        id<MTLComputePipelineState> quad = nil;
+        if (quads) {
+            // One input per grid row. No padding or scratch allocation.
+            uint32_t tile = 1;
+            MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+            [values setConstantValue:&tile type:MTLDataTypeUInt atIndex:0];
+            fn = [linear->library newFunctionWithName:@"q35_q2_g128_quads"
+                                       constantValues:values error:&issue];
+            if (fn) quad = [linear->queue.device newComputePipelineStateWithFunction:fn error:&issue];
+            if (!quad || quad.threadExecutionWidth != SimdWidth ||
+                quad.maxTotalThreadsPerThreadgroup < SimdWidth) {
+                report(error, capacity, issue.localizedDescription ?: @"Could not initialize q35_q2_g128_quads");
+                return false;
+            }
+        }
+        linear->q2_ordered = ordered;
+        linear->q2_quads = quad;
+        return true;
+    }
+}
+
+void emlx_linear_q2_grids(void *handle, uint64_t *ordered, uint64_t *quads) {
+    EmlxLinear *linear = (__bridge EmlxLinear *)handle;
+    *ordered = linear->q2_ordered_grids;
+    *quads = linear->q2_quad_grids;
+}
+
+// Native affine planes only. The quad kernel reads uint2 and writes four
+// rows per SIMD group, with no tail mask or fused SiLU. Test the fragment
+// size and actual byte offsets, not just the original matrix dimensions.
+static bool q2_eligible(Layout s, Slice slice, size_t count) {
+    return s.quant_fmt == 0 && s.bits == 2 && s.group == 128 &&
+           (s.format == 1 || s.format == 2) && s.cols > 0 && s.cols % 128 == 0 &&
+           s.weight_stride == s.cols / 4 && s.param_stride == s.cols / 64 &&
+           slice.weights % 4 == 0 && (slice.scales | slice.biases) % 2 == 0 &&
+           count > 0 && count <= UINT32_MAX / SimdWidth;
+}
+
+static bool q2_can_quad(Layout s, Slice slice, size_t count) {
+    return s.cols % 1024 == 0 && count % 4 == 0 &&
+           slice.weights % 8 == 0 && s.silu_scale == 0.0f;
+}
+
+static void project_q2(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
+                       id<MTLBuffer> weights, Layout s, Slice slice,
+                       size_t count, size_t inputs) {
+    bool quad = linear->q2_quads && q2_can_quad(s, slice, count);
+    id<MTLComputePipelineState> pso = quad ? linear->q2_quads : linear->q2_ordered;
+    [encoder setComputePipelineState:pso];
+    [encoder setBuffer:linear->staging offset:slice.input atIndex:0];
+    [encoder setBuffer:weights offset:slice.weights atIndex:1];
+    [encoder setBuffer:weights offset:slice.scales atIndex:2];
+    [encoder setBuffer:weights offset:slice.biases atIndex:3];
+    [encoder setBuffer:linear->staging offset:slice.result atIndex:4];
+    if (quad) {
+        Q35ProjShape ps = {s.cols, (uint32_t)count, (uint32_t)inputs, s.format};
+        [encoder setBytes:&ps length:sizeof(ps) atIndex:5];
+        ++linear->q2_quad_grids;
+    } else {
+        [encoder setBytes:&s length:sizeof(s) atIndex:5];
+        ++linear->q2_ordered_grids;
+    }
+    size_t groups = quad ? count / 4 : count;
+    size_t threads = pso.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+    [encoder dispatchThreads:MTLSizeMake(groups * SimdWidth, inputs, 1)
+        threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+}
+
 static void project_opts(EmlxLinear *linear, id<MTLComputeCommandEncoder> encoder,
                          const Projection *job, Slice slice, size_t first, size_t count, size_t inputs,
                          bool fast_reduce) {
@@ -696,6 +784,10 @@ static void project_opts(EmlxLinear *linear, id<MTLComputeCommandEncoder> encode
             memcpy(storage + slice.scales, job->scales + first * s.param_stride, count * s.param_stride);
             memcpy(storage + slice.biases, job->biases + first * s.param_stride, count * s.param_stride);
         }
+    }
+    if (linear->q2_ordered && q2_eligible(s, slice, count)) {
+        project_q2(linear, encoder, weights, s, slice, count, inputs);
+        return;
     }
     bool stripe = s.bits == 4 && s.format == 2 && s.group == 64 && s.cols % 256 == 0;
     bool lanes = slice.direct && stripe;

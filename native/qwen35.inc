@@ -98,10 +98,6 @@ typedef struct {
 } Q35HadamardShape;
 
 typedef struct {
-    uint32_t cols, rows, count, fmt;
-} Q35ProjShape;
-
-typedef struct {
     uint32_t span, first, separate, record, qk_read, qk_write;
 } Q35AttnWindow;
 
