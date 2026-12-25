@@ -97,31 +97,67 @@ fn metal_error(buffer: &[u8]) -> String {
         .to_owned()
 }
 
+fn trace_enabled() -> bool {
+    std::env::var("INFERRAX_TRACE").as_deref() == Ok("1")
+}
+
+// Keep diagnostics off stdout, including for bench-decode JSON consumers.
+macro_rules! fallback {
+    ($c:expr, $detail:expr) => {{
+        if trace_enabled() {
+            eprintln!("[q35] fallback {}:{} {} shared={}/{} bytes",
+                file!(), line!(), $detail, $c.shared_cache_bytes(), $c.shared_budget());
+        }
+        return Ok(None)
+    }};
+}
+
 fn check_q2_g128_packed(c: &Checkpoint, base: &str) -> Result<Option<(usize, String)>, String> {
-    let Some(id) = c.entry_id(&format!("{base}.weight")) else { return Ok(None) };
+    let Some(id) = c.entry_id(&format!("{base}.weight")) else { fallback!(c, base) };
     let m = c.projection_matrix_by_id(id, base)?;
     if m.packed.is_none() || !m.rows.is_multiple_of(4) {
-        return Ok(None);
+        fallback!(c, format_args!("{} rows={} width={} packed={} affine={:?}", base,
+            m.rows, m.width, m.packed.is_some(), m.affine.map(|q| (q.bits, q.group, q.dtype))));
     }
     if m.quant.is_some() && m.width.is_multiple_of(256) {
         return Ok(Some((id, base.to_owned())));
     }
-    let Some(q) = m.affine else { return Ok(None) };
+    let Some(q) = m.affine else { fallback!(c, base) };
     if q.bits != 2 || q.group != 128 || !matches!(q.dtype, Dtype::F16 | Dtype::BF16)
         || !m.width.is_multiple_of(1024)
     {
-        return Ok(None);
+        fallback!(c, format_args!("{} rows={} width={} packed={} affine={:?}", base,
+            m.rows, m.width, m.packed.is_some(), m.affine.map(|q| (q.bits, q.group, q.dtype))));
     }
     Ok(Some((id, base.to_owned())))
 }
 
-fn check_dense_k4_packed(c: &Checkpoint, base: &str) -> Result<Option<(usize, String)>, String> {
-    let Some(id) = c.entry_id(&format!("{base}.weight")) else { return Ok(None) };
+fn gate_q2_shape(rows: usize, width: usize, heads: usize, hidden: usize) -> bool {
+    rows == heads && rows > 0 && rows.is_multiple_of(4)
+        && width == hidden && width > 0 && width.is_multiple_of(1024)
+}
+
+fn check_gate(c: &Checkpoint, base: &str, heads: usize, hidden: usize, allow_q2: bool) -> Result<Option<(usize, String)>, String> {
+    let Some(id) = c.entry_id(&format!("{base}.weight")) else { fallback!(c, base) };
     let m = c.projection_matrix_by_id(id, base)?;
+    // The small GatedDeltaNet a/b gates consume the unrotated hidden vector.
+    // Reuse the existing SIMD kernel only for native affine Q2, never recoded weights.
+    if allow_q2 && c.prism().is_none() && m.quant.is_none() && m.native_quant.is_none()
+        && gate_q2_shape(m.rows, m.width, heads, hidden)
+        && m.affine.is_some_and(|q| q.bits == 2 && q.group == 128
+            && matches!(q.dtype, Dtype::F16 | Dtype::BF16))
+        && m.packed.is_some()
+    {
+        if trace_enabled() && base.contains(".layers.0.") {
+            eprintln!("[q35] SIMD Q2 gate {base}");
+        }
+        return Ok(Some((id, base.to_owned())));
+    }
     if m.affine.is_some() || !matches!(m.dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16)
         || !m.width.is_multiple_of(512) || m.packed.is_none()
     {
-        return Ok(None);
+        fallback!(c, format_args!("{} rows={} width={} packed={} affine={:?}", base,
+            m.rows, m.width, m.packed.is_some(), m.affine.map(|q| (q.bits, q.group, q.dtype))));
     }
     Ok(Some((id, base.to_owned())))
 }
@@ -183,7 +219,9 @@ struct GpuQwen35 {
     norm_offset: f32,
     rope_delta: i32,
     x_scratch: Vec<f32>,
-    row_scratch: Vec<f32>,
+    desc_scratch: Vec<Q35LayerDesc>,
+    reuse_descs: bool,
+    desc_owner: Option<(u64, u64)>,
 }
 
 impl Drop for GpuQwen35 {
@@ -212,29 +250,29 @@ impl GpuQwen35 {
         hidden: usize,
     ) -> Result<Option<Self>, String> {
         if std::env::var_os("EMLX_Q35_CPU").is_some() || c.shared_budget() == 0 {
-            return Ok(None);
+            fallback!(c, "EMLX_Q35_CPU set or shared cache disabled");
         }
         if cpu_layers.is_empty() || cpu_layers.len() > 128
             || cpu_layers.iter().any(|l| l.mlp.is_routed())
         {
-            return Ok(None);
+            fallback!(c, "unsupported layer count or routed MLP");
         }
         let cfg = c.text();
-        let Ok(inter) = dim(cfg, "intermediate_size") else { return Ok(None) };
-        let Ok(vocab) = dim(cfg, "vocab_size") else { return Ok(None) };
-        let Ok(nq) = dim(cfg, "num_attention_heads") else { return Ok(None) };
-        let Ok(nk) = dim(cfg, "num_key_value_heads") else { return Ok(None) };
+        let Ok(inter) = dim(cfg, "intermediate_size") else { fallback!(c, "intermediate_size") };
+        let Ok(vocab) = dim(cfg, "vocab_size") else { fallback!(c, "vocab_size") };
+        let Ok(nq) = dim(cfg, "num_attention_heads") else { fallback!(c, "num_attention_heads") };
+        let Ok(nk) = dim(cfg, "num_key_value_heads") else { fallback!(c, "num_key_value_heads") };
         let head_dim = if cfg["head_dim"].is_null() {
             hidden / nq
         } else {
-            let Ok(v) = dim(cfg, "head_dim") else { return Ok(None) };
+            let Ok(v) = dim(cfg, "head_dim") else { fallback!(c, "head_dim") };
             v
         };
-        let Ok(linear_nk) = dim(cfg, "linear_num_key_heads") else { return Ok(None) };
-        let Ok(linear_nv) = dim(cfg, "linear_num_value_heads") else { return Ok(None) };
-        let Ok(linear_dk) = dim(cfg, "linear_key_head_dim") else { return Ok(None) };
-        let Ok(linear_dv) = dim(cfg, "linear_value_head_dim") else { return Ok(None) };
-        let Ok(conv_kernel) = dim(cfg, "linear_conv_kernel_dim") else { return Ok(None) };
+        let Ok(linear_nk) = dim(cfg, "linear_num_key_heads") else { fallback!(c, "linear_num_key_heads") };
+        let Ok(linear_nv) = dim(cfg, "linear_num_value_heads") else { fallback!(c, "linear_num_value_heads") };
+        let Ok(linear_dk) = dim(cfg, "linear_key_head_dim") else { fallback!(c, "linear_key_head_dim") };
+        let Ok(linear_dv) = dim(cfg, "linear_value_head_dim") else { fallback!(c, "linear_value_head_dim") };
+        let Ok(conv_kernel) = dim(cfg, "linear_conv_kernel_dim") else { fallback!(c, "linear_conv_kernel_dim") };
         let attn_width = nq * head_dim;
         if attn_width != linear_nv * linear_dv
             || !hidden.is_multiple_of(1024)
@@ -249,7 +287,7 @@ impl GpuQwen35 {
             || cfg["attention_bias"].as_bool().unwrap_or(false)
             || !cfg["attn_output_gate"].as_bool().unwrap_or(true)
         {
-            return Ok(None);
+            fallback!(c, "unsupported attention or MLP dimensions, bias or gating");
         }
         let kind = match &cfg["output_gate_type"] {
             Value::Null => cfg["hidden_act"].as_str(),
@@ -269,18 +307,18 @@ impl GpuQwen35 {
         let rotary = (rope_param("partial_rotary_factor", 0.25) * head_dim as f64) as usize;
 
         let embed_base = format!("{model}.embed_tokens");
-        let Some(embed_id) = c.entry_id(&format!("{embed_base}.weight")) else { return Ok(None) };
+        let Some(embed_id) = c.entry_id(&format!("{embed_base}.weight")) else { fallback!(c, "missing input embeddings") };
         let Some((head_id, head_base)) = check_q2_g128_packed(c, head)? else { return Ok(None) };
 
         let (signs_buf, hadamard_block, sign_off_hidden, sign_off_attn, sign_off_inter) =
             if let Some(prism) = c.prism() {
                 let blk = prism.block_size();
                 if !matches!(blk, 512 | 1024 | 2048) {
-                    return Ok(None);
+                    fallback!(c, "unsupported Hadamard block");
                 }
-                let Some(sh) = prism.signs_for(hidden) else { return Ok(None) };
-                let Some(sa) = prism.signs_for(attn_width) else { return Ok(None) };
-                let Some(si) = prism.signs_for(inter) else { return Ok(None) };
+                let Some(sh) = prism.signs_for(hidden) else { fallback!(c, "missing hidden signs") };
+                let Some(sa) = prism.signs_for(attn_width) else { fallback!(c, "missing attention signs") };
+                let Some(si) = prism.signs_for(inter) else { fallback!(c, "missing MLP signs") };
                 let mut all_signs = Vec::with_capacity(sh.len() + sa.len() + si.len());
                 let off_h = 0u32;
                 all_signs.extend_from_slice(sh);
@@ -289,20 +327,21 @@ impl GpuQwen35 {
                 let off_i = all_signs.len() as u32;
                 all_signs.extend_from_slice(si);
                 let Some(buf) = c.cached_aux_f32_buffer("q35.prism.signs", &all_signs)? else {
-                    return Ok(None);
+                    fallback!(c, "sign buffer allocation");
                 };
                 (Some(buf), blk as u32, off_h, off_a, off_i)
             } else {
                 (None, 0, 0, 0, 0)
             };
 
+        let m3 = std::env::var("INFERRAX_M3").as_deref() == Ok("1");
         let mut layers = Vec::with_capacity(cpu_layers.len());
         let channels = 2 * linear_nk * linear_dk + linear_nv * linear_dv;
         for (i, cl) in cpu_layers.iter().enumerate() {
             let base = &cl.base;
             let is_linear = cl.is_linear();
             if is_linear && c.has(&format!("{base}.linear_attn.in_proj_qkvz.weight")) {
-                return Ok(None);
+                fallback!(c, "fused in_proj_qkvz");
             }
             let mut aux = Vec::new();
             let input_norm_off = push_aux(&mut aux, c, &format!("{base}.input_layernorm.weight"), hidden)?;
@@ -314,7 +353,7 @@ impl GpuQwen35 {
                 let conv_name = format!("{ab}.conv1d.weight");
                 let sh = c.shape(&conv_name)?;
                 if sh != [channels, conv_kernel, 1] && sh != [channels, 1, conv_kernel] {
-                    return Ok(None);
+                    fallback!(c, "unsupported convolution layout");
                 }
                 let _ = push_aux(&mut aux, c, &conv_name, channels * conv_kernel)?;
                 let _ = push_aux(&mut aux, c, &format!("{ab}.dt_bias"), linear_nv)?;
@@ -322,8 +361,8 @@ impl GpuQwen35 {
                 let _ = push_aux(&mut aux, c, &format!("{ab}.norm.weight"), linear_dv)?;
                 let Some(qkv) = check_q2_g128_packed(c, &format!("{ab}.in_proj_qkv"))? else { return Ok(None) };
                 let Some(z) = check_q2_g128_packed(c, &format!("{ab}.in_proj_z"))? else { return Ok(None) };
-                let Some(b) = check_dense_k4_packed(c, &format!("{ab}.in_proj_b"))? else { return Ok(None) };
-                let Some(a) = check_dense_k4_packed(c, &format!("{ab}.in_proj_a"))? else { return Ok(None) };
+                let Some(b) = check_gate(c, &format!("{ab}.in_proj_b"), linear_nv, hidden, m3)? else { return Ok(None) };
+                let Some(a) = check_gate(c, &format!("{ab}.in_proj_a"), linear_nv, hidden, m3)? else { return Ok(None) };
                 let Some(out) = check_q2_g128_packed(c, &format!("{ab}.out_proj"))? else { return Ok(None) };
                 (qkv, z, b, a, Some(out))
             } else {
@@ -341,7 +380,7 @@ impl GpuQwen35 {
             let Some(up_proj) = check_q2_g128_packed(c, &format!("{base}.mlp.up_proj"))? else { return Ok(None) };
             let Some(down_proj) = check_q2_g128_packed(c, &format!("{base}.mlp.down_proj"))? else { return Ok(None) };
             let Some(aux_buf) = c.cached_aux_f32_buffer(&format!("q35.aux.layer.{i}"), &aux)? else {
-                return Ok(None);
+                fallback!(c, "layer auxiliary allocation");
             };
             layers.push(GpuQ35Layer {
                 is_linear, aux_buf, state_buf: ptr::null_mut(), qk_slot: 0,
@@ -353,7 +392,7 @@ impl GpuQwen35 {
         let final_norm_vals = c.cached_values(&format!("{model}.norm.weight"))?;
         width("final norm", &final_norm_vals, hidden)?;
         let Some(final_norm_buf) = c.cached_aux_f32_buffer("q35.aux.final_norm", &final_norm_vals)? else {
-            return Ok(None);
+            fallback!(c, "final norm allocation");
         };
         let gpu = c.gpu()?;
         let pool = unsafe { emlx_pool_retain(gpu.handle_ptr()) };
@@ -388,7 +427,9 @@ impl GpuQwen35 {
             norm_offset,
             rope_delta: 0,
             x_scratch: Vec::new(),
-            row_scratch: Vec::with_capacity(hidden),
+            desc_scratch: Vec::with_capacity(cpu_layers.len()),
+            reuse_descs: m3,
+            desc_owner: None,
         }))
     }
 
@@ -408,32 +449,45 @@ impl GpuQwen35 {
             NativeProjection::zeroed()
         };
 
-        let mut descs = Vec::with_capacity(self.layers.len());
-        for l in &mut self.layers {
-            let p0 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p0.0, &l.p0.1)?)?;
-            let p1 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p1.0, &l.p1.1)?)?;
-            let p2 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p2.0, &l.p2.1)?)?;
-            let p3 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p3.0, &l.p3.1)?)?;
-            let p4 = match &l.p4 {
-                Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
-                None => NativeProjection::zeroed(),
-            };
-            let gate_proj = NativeProjection::matrix(&c.projection_matrix_by_id(l.gate_proj.0, &l.gate_proj.1)?)?;
-            let up_proj = NativeProjection::matrix(&c.projection_matrix_by_id(l.up_proj.0, &l.up_proj.1)?)?;
-            let down_proj = NativeProjection::matrix(&c.projection_matrix_by_id(l.down_proj.0, &l.down_proj.1)?)?;
-            descs.push(Q35LayerDesc {
-                is_linear: u32::from(l.is_linear),
-                pad0: 0,
-                aux_buf: l.aux_buf.handle.as_ptr(),
-                state_buf: &mut l.state_buf as *mut *mut c_void,
-                qk_slot: &mut l.qk_slot as *mut u32,
-                input_norm_off: l.input_norm_off,
-                post_norm_off: l.post_norm_off,
-                attn_weights_off: l.attn_weights_off,
-                pad1: 0,
-                p0, p1, p2, p3, p4,
-                gate_proj, up_proj, down_proj,
-            });
+        let descs = &mut self.desc_scratch;
+        // Decoder borrows its checkpoint. The packed buffers and weight views
+        // remain valid for that borrow. Never reuse bindings across generations.
+        let owner = c.shared_identity();
+        if !self.reuse_descs || self.desc_owner != Some(owner) {
+            self.desc_owner = None;
+            descs.clear();
+            for l in &mut self.layers {
+                let p0 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p0.0, &l.p0.1)?)?;
+                let p1 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p1.0, &l.p1.1)?)?;
+                let p2 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p2.0, &l.p2.1)?)?;
+                let p3 = NativeProjection::matrix(&c.projection_matrix_by_id(l.p3.0, &l.p3.1)?)?;
+                let p4 = match &l.p4 {
+                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                    None => NativeProjection::zeroed(),
+                };
+                let gate_proj = NativeProjection::matrix(&c.projection_matrix_by_id(l.gate_proj.0, &l.gate_proj.1)?)?;
+                let up_proj = NativeProjection::matrix(&c.projection_matrix_by_id(l.up_proj.0, &l.up_proj.1)?)?;
+                let down_proj = NativeProjection::matrix(&c.projection_matrix_by_id(l.down_proj.0, &l.down_proj.1)?)?;
+                descs.push(Q35LayerDesc {
+                    is_linear: u32::from(l.is_linear),
+                    pad0: 0,
+                    aux_buf: l.aux_buf.handle.as_ptr(),
+                    state_buf: ptr::null_mut(),
+                    qk_slot: ptr::null_mut(),
+                    input_norm_off: l.input_norm_off,
+                    post_norm_off: l.post_norm_off,
+                    attn_weights_off: l.attn_weights_off,
+                    pad1: 0,
+                    p0, p1, p2, p3, p4,
+                    gate_proj, up_proj, down_proj,
+                });
+            }
+            self.desc_owner = Some(owner);
+        }
+        // Reborrow mutable state on every submission, including after a restore.
+        for (desc, layer) in descs.iter_mut().zip(&mut self.layers) {
+            desc.state_buf = &mut layer.state_buf;
+            desc.qk_slot = &mut layer.qk_slot;
         }
 
         let mut last_hidden = if emit_greedy { Vec::new() } else { vec![0.0f32; hidden] };
@@ -454,12 +508,10 @@ impl GpuQwen35 {
                     }
                     self.x_scratch.extend_from_slice(vis);
                 } else {
-                    self.row_scratch.clear();
-                    let n = c.row_into_by_id(self.embed_id, &self.embed_base, tok as usize, &mut self.row_scratch)?;
+                    let n = c.row_into_by_id(self.embed_id, &self.embed_base, tok as usize, &mut self.x_scratch)?;
                     if n != hidden {
                         return Err(format!("embed_tokens: expected {hidden}, got {n}"));
                     }
-                    self.x_scratch.extend_from_slice(&self.row_scratch);
                 }
             }
             let slab_mrope = mm.and_then(|m| {
@@ -593,6 +645,10 @@ impl Qwen35 {
         let eps_val = eps(cfg)?;
         let hidden = dim(cfg, "hidden_size")?;
         let gpu = GpuQwen35::try_new(c, model, &head, &layers, offset, eps_val, hidden)?;
+        if trace_enabled() {
+            eprintln!("[q35] resident={} shared={}/{} bytes",
+                gpu.is_some(), c.shared_cache_bytes(), c.shared_budget());
+        }
         Ok(Self {
             model, head, layers, gpu, offset, eps: eps_val, width: hidden, rope_delta: 0,
         })
@@ -704,5 +760,20 @@ impl Qwen35 {
             for (v, f) in x.iter_mut().zip(ff) { *v += f; }
         }
         norm(c, &format!("{}.norm", self.model), &x, self.eps, self.offset)
+    }
+}
+
+#[cfg(test)]
+mod m3_tests {
+    use super::gate_q2_shape;
+
+    #[test]
+    fn gate_requires_exact_dimensions_and_full_simd_groups() {
+        assert!(gate_q2_shape(48, 5120, 48, 5120));
+        assert!(!gate_q2_shape(47, 5120, 47, 5120));
+        assert!(!gate_q2_shape(52, 5120, 48, 5120));
+        assert!(!gate_q2_shape(48, 4096, 48, 5120));
+        assert!(!gate_q2_shape(48, 4608, 48, 4608));
+        assert!(!gate_q2_shape(0, 0, 0, 0));
     }
 }
