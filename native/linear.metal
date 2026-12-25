@@ -2473,6 +2473,49 @@ kernel void expert_grid(device const float *x [[buffer(0)]],
     }
 }
 
+// Native MLX Q2, group 128, half or bfloat parameters. Keep the same
+// per-lane column order as affine_gemv: lane, lane+32, lane+64, lane+96.
+// Each group spans eight U32s. A lane has the same shift for all four
+// products and the whole SIMD group uses one scale/bias pair.
+inline float q2_g128_lane(device const float *x, device const uint *words,
+                          device const uchar *scales, device const uchar *biases,
+                          uint groups, uint format, uint lane) {
+    const uint shift = (lane & 15u) * 2u;
+    float sum = 0.0f;
+    for (uint g = 0; g < groups; ++g) {
+        const float scale = read_float(scales, g, format);
+        const float bias = read_float(biases, g, format);
+        const uint base = g * 8u + (lane >> 4);
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 4; ++k) {
+            uint code = (words[base + 2u * k] >> shift) & 3u;
+            float weight = float(code) * scale + bias;
+            sum += weight * x[g * 128u + 32u * k + lane];
+        }
+    }
+    return sum;
+}
+
+// Same buffer bindings as q35_q2_g128_quads, but buffer 5 carries Layout.
+// The grid width tracks the current output fragment, including odd row tails.
+kernel void affine_q2_g128(device const float *x [[buffer(0)]],
+                            device const uint *weights [[buffer(1)]],
+                            device const uchar *scales [[buffer(2)]],
+                            device const uchar *biases [[buffer(3)]],
+                            device float *y [[buffer(4)]],
+                            constant Layout &s [[buffer(5)]],
+                            uint3 pos [[thread_position_in_grid]],
+                            uint3 grid [[threads_per_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    uint row = pos.x / 32u;
+    ulong p = ulong(row) * s.param_stride;
+    float part = q2_g128_lane(x + ulong(pos.y) * s.cols,
+        weights + ulong(row) * (s.weight_stride / 4u),
+        scales + p, biases + p, s.cols / 128u, s.format, lane);
+    float result = simd_sum(part);
+    if (lane == 0) y[ulong(pos.y) * (grid.x / 32u) + row] = finish_row(result, s.silu_scale);
+}
+
 kernel void affine_gemv(device const float *x [[buffer(0)]],
                         device const uchar *weights [[buffer(1)]],
                         device float *y [[buffer(2)]],

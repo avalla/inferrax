@@ -359,6 +359,8 @@ unsafe extern "C" {
         capacity: usize,
     ) -> bool;
     fn emlx_linear_waits(handle: *mut c_void) -> u64;
+    fn emlx_linear_enable_q2(handle: *mut c_void, quads: bool, error: *mut c_char, capacity: usize) -> bool;
+    fn emlx_linear_q2_grids(handle: *mut c_void, ordered: *mut u64, quads: *mut u64);
     fn emlx_linear_greedy(handle: *mut c_void, job: *const NativeProjection, inputs: *const *const f32,
         count: usize, tokens: *mut u32, submitted: *mut bool, error: *mut c_char, capacity: usize) -> bool;
     fn emlx_linear_apply_batch(
@@ -398,6 +400,24 @@ impl Drop for BufferSnapshot {
             // SAFETY: unique owner of retained NSArray<id<MTLBuffer>>.
             unsafe { emlx_drop_snapshot(self.handle) };
             self.handle = ptr::null_mut();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Q2Mode {
+    Off,
+    Ordered,
+    Quads,
+}
+
+impl Q2Mode {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "" | "0" => Ok(Self::Off),
+            "1" | "ordered" => Ok(Self::Ordered),
+            "quads" => Ok(Self::Quads),
+            _ => Err("expected INFERRAX_Q2=0, ordered, 1 or quads".into()),
         }
     }
 }
@@ -468,6 +488,11 @@ impl Linear {
         s
     }
     pub(crate) fn new() -> Result<Self, String> {
+        let mode = Q2Mode::parse(&std::env::var("INFERRAX_Q2").unwrap_or_default())?;
+        Self::new_with_q2(mode)
+    }
+
+    fn new_with_q2(mode: Q2Mode) -> Result<Self, String> {
         const SOURCE: &str = concat!(include_str!("../native/linear.metal"), "\n",
             include_str!("../native/attention.metal"), "\n", include_str!("../native/hyper.metal"), "\n",
             include_str!("../native/resident_moe.metal"), "\n", include_str!("../native/quant.metal"), "\n",
@@ -478,10 +503,27 @@ impl Linear {
         let handle = unsafe {
             emlx_linear_create(SOURCE.as_ptr().cast(), error.as_mut_ptr().cast(), error.len())
         };
-        Ok(Self {
+        let linear = Self {
             handle: NonNull::new(handle).ok_or_else(|| metal_error(&error))?,
             scratch: std::cell::RefCell::new(attention::RoutedScratch::default()),
-        })
+        };
+        if mode != Q2Mode::Off {
+            // SAFETY: the retained handle is live and not yet shared. On failure
+            // Linear::drop releases it together with any initialized pipelines.
+            let ok = unsafe {
+                emlx_linear_enable_q2(linear.handle.as_ptr(), mode == Q2Mode::Quads,
+                    error.as_mut_ptr().cast(), error.len())
+            };
+            if !ok { return Err(metal_error(&error)); }
+        }
+        Ok(linear)
+    }
+
+    pub(crate) fn q2_grids(&self) -> (u64, u64) {
+        let (mut ordered, mut quads) = (0, 0);
+        // SAFETY: both outputs refer to distinct, writable u64s.
+        unsafe { emlx_linear_q2_grids(self.handle.as_ptr(), &mut ordered, &mut quads) };
+        (ordered, quads)
     }
 
     pub(crate) fn routed_selected_buf(&self) -> std::cell::Ref<'_, [u32]> {
@@ -772,6 +814,9 @@ impl Drop for Linear {
         unsafe { emlx_linear_destroy(self.handle.as_ptr()) };
     }
 }
+
+#[cfg(test)]
+mod q2_tests;
 
 #[cfg(test)]
 mod tests {
