@@ -176,9 +176,49 @@ impl NGrams {
     }
 }
 
+/// Rebuild `(multipliers, head sizes, head offsets)` like
+/// `Qwen4MoeTextNGramEmbedding.__init__` in transformers. `order` is the
+/// position of the layer in `ple_layer_ids`.
+pub(super) fn ngram_constants(vocab: u32, ngram: usize, heads_per_order: usize, base: usize, order: usize, seed: u64)
+    -> Result<(Vec<i64>, Vec<i64>, Vec<i64>), String>
+{
+    const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+    fn splitmix64(v: u64) -> u64 {
+        let v = v.wrapping_add(GAMMA);
+        let v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        v ^ (v >> 31)
+    }
+    let prime = |v: u64| v == 2 || v > 2 && v % 2 != 0
+        && (3..).step_by(2).take_while(|d| d * d <= v).all(|d| !v.is_multiple_of(d));
+    let heads = ngram.checked_sub(1).and_then(|n| n.checked_mul(heads_per_order))
+        .filter(|&h| h > 0 && h <= 1024 && order < 1024 && base < 1 << 32)
+        .ok_or("invalid Qwen4 n-gram parameters")?;
+    let half = (i64::MAX as u64 / u64::from(vocab.max(1)) / 2).max(1);
+    let start = seed.wrapping_add(10007 * order as u64);
+    let mults = (1..=ngram as u64)
+        .map(|i| (2 * (splitmix64(start.wrapping_add(GAMMA.wrapping_mul(i))) % half) + 1) as i64).collect();
+    let sizes: Vec<i64> = (base as u64..).filter(|&v| prime(v)).skip(order * heads).take(heads)
+        .map(|v| v as i64).collect();
+    let offsets = sizes.iter().scan(0, |total, size| { let at = *total; *total += size; Some(at) }).collect();
+    Ok((mults, sizes, offsets))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Values stored in Qwen/Qwen4-35B-A3B, layers.1.ple.ple_embedding.
+    #[test]
+    fn rebuilt_ngram_constants_match_the_original_checkpoint() {
+        let (mults, sizes, offsets) = ngram_constants(248_320, 3, 8, 10_000_000, 0, 1234).unwrap();
+        assert_eq!(mults, [23703573157769, 20109073645365, 8052911324071]);
+        assert_eq!(sizes, [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189,
+            10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339]);
+        assert_eq!((offsets[1], offsets[15]), (10000019, 150002747));
+        assert!(ngram_constants(8, 1, 8, 100, 0, 0).is_err());
+        assert_eq!(ngram_constants(8, 2, 2, 10, 1, 0).unwrap().1, [17, 19], "a second PLE layer continues the primes");
+    }
 
     fn close(actual: &[f32], expected: &[f32]) {
         assert_eq!(actual.len(), expected.len());

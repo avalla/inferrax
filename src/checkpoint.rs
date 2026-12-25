@@ -17,6 +17,9 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod qwen4_mlx;
+mod row_reader;
+
 static NEXT_SHARED_ID: AtomicU64 = AtomicU64::new(1);
 
 struct Entry {
@@ -29,6 +32,8 @@ struct Entry {
     packed: OnceCell<Packed>,
     quant_meta: OnceCell<(QuantFormat, f32)>,
     decoded: OnceCell<Box<[f32]>>,
+    // The file stores `1 + w` for a norm whose kernels expect `w`.
+    folded: bool,
 }
 
 struct NativeQuantLayout {
@@ -58,6 +63,7 @@ pub struct Checkpoint {
     mmap_metal: RefCell<HashMap<(usize, usize, usize), Packed>>,
     shards: Vec<Mmap>,
     sources: Vec<File>,
+    row_reader: OnceCell<Option<row_reader::RowReader>>,
     experts: Option<RefCell<ExpertCache>>,
     shared_budget: usize,
     shared_used: Cell<usize>,
@@ -209,7 +215,7 @@ impl Checkpoint {
                     shard: shards.len(), range: start..start + data.len(),
                     dtype: tensor.dtype(), shape: tensor.shape().to_vec(), packed: OnceCell::new(),
                     quant_meta: OnceCell::new(), native_quant: OnceCell::new(),
-                    affine: OnceCell::new(), decoded: OnceCell::new(),
+                    affine: OnceCell::new(), decoded: OnceCell::new(), folded: false,
                 };
                 let idx = entries.len();
                 if entry_index.insert(name.clone(), idx).is_some() {
@@ -224,6 +230,7 @@ impl Checkpoint {
         if entries.is_empty() || (!mapping.is_empty() && mapping.len() != entries.len()) {
             return Err("missing tensor(s) in SafeTensors checkpoint".into());
         }
+        qwen4_mlx::adapt(&config, &mut entries, &mut entry_index, &mut entry_names)?;
         let prism = (config["model_type"] == "prism_hadamard_qwen35")
             .then(|| Prism::load(dir)).transpose()?;
         let generation = dir.join("generation_config.json");
@@ -241,7 +248,7 @@ impl Checkpoint {
         Ok(Self { dir: dir.to_path_buf(), config, eos, entries, entry_index, entry_names, aux_buffers: RefCell::new(HashMap::new()),
             qwen4_template: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
-            shards, sources, experts: None, prism, gpu: OnceCell::new(),
+            shards, sources, row_reader: OnceCell::new(), experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
             kv_fp16: false, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto })
@@ -529,12 +536,22 @@ impl Checkpoint {
 
     pub(crate) fn values(&self, name: &str) -> Result<Vec<f32>, String> {
         let t = self.entry(name)?;
-        floats(t.dtype, self.data(t)).map_err(|e| format!("{name}: {e}"))
+        self.decode(t).map_err(|e| format!("{name}: {e}"))
+    }
+
+    fn decode(&self, t: &Entry) -> Result<Vec<f32>, String> {
+        let mut values = floats(t.dtype, self.data(t))?;
+        if t.folded {
+            // Exact in F32 for BF16 inputs at the magnitudes of norm weights, so
+            // the kernels' later `1 + w` restores the stored value.
+            for v in &mut values { *v -= 1.0; }
+        }
+        Ok(values)
     }
 
     fn cached_values_entry<'a>(&'a self, entry: &'a Entry, name: &str) -> Result<Cow<'a, [f32]>, String> {
         if let Some(weights) = entry.decoded.get() { return Ok(Cow::Borrowed(weights)); }
-        let weights = floats(entry.dtype, self.data(entry)).map_err(|e| format!("{name}: {e}"))?;
+        let weights = self.decode(entry).map_err(|e| format!("{name}: {e}"))?;
         let bytes = std::mem::size_of_val(weights.as_slice());
         let used = self.shared_used.get();
         if bytes > self.shared_budget - used || bytes == 0 { return Ok(Cow::Owned(weights)); }
@@ -940,6 +957,32 @@ impl Checkpoint {
     pub(crate) fn row_by_id(&self, id: usize, base: &str, row: usize) -> Result<Vec<f32>, String> {
         let m = self.matrix_entry(&self.entries[id], base, None)?;
         self.row_matrix(m, base, row)
+    }
+
+    /// Page in scattered rows in parallel before `row_into*` reads them through
+    /// the mapping. Advisory: skips anything it cannot resolve.
+    pub(crate) fn warm_rows<'a>(&self, rows: impl Iterator<Item = (usize, &'a str, usize)>) {
+        let mut ranges = Vec::new();
+        for (id, base, row) in rows {
+            let entry = &self.entries[id];
+            // Validates the shape and fills the affine layout on first use.
+            if self.matrix_entry(entry, base, None).is_err() || row >= entry.shape[0] { continue; }
+            let mut add = |shard: usize, range: &Range<usize>| {
+                let stride = range.len() / entry.shape[0];
+                let start = range.start + row * stride;
+                ranges.push((shard, start..start + stride));
+            };
+            add(entry.shard, &entry.range);
+            if let Some(q) = entry.affine.get() {
+                add(q.scales.0, &q.scales.1);
+                add(q.biases.0, &q.biases.1);
+            }
+        }
+        if ranges.len() < 4 { return; }
+        let reader = self.row_reader.get_or_init(|| {
+            self.sources.iter().map(File::try_clone).collect::<Result<_, _>>().ok().map(row_reader::RowReader::new)
+        });
+        if let Some(reader) = reader { reader.load(ranges.into_iter()); }
     }
 
     pub(crate) fn row_into(&self, base: &str, row: usize, dst: &mut Vec<f32>) -> Result<usize, String> {
