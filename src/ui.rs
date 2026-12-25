@@ -1647,6 +1647,7 @@ pub fn print_help(to_stderr: bool) {
     s.push('\n');
 
     s.push_str(&section("BENCHMARKS & DIAGNOSTICS"));
+    s.push_str(&row("tune", "[DIR] [options]", "Compare profiles locally, default model root ~/LLMs"));
     s.push_str(&row("bench-decode", "<DIR> <PROMPT> <N>", "JSON decode latency, TTFT, and cache telemetry"));
     s.push_str(&row("bench-batch", "<DIR> <N> <CC> <BUDGET> ...", "JSON batched + speculative throughput benchmark"));
     s.push_str(&row("inspect", "<DIR> [FILTER]", "Inspect SafeTensors architecture & quantization bar chart"));
@@ -1689,6 +1690,15 @@ pub fn print_subcommand_help(cmd: &str) {
     };
 
     match cmd {
+        "generate" | "bench-decode" => {
+            s.push_str(&format!("  inferrax {cmd} <DIR> <PROMPT> <N> [options]\n\n"));
+            s.push_str(&flag("--lookahead <N>", "Verified prompt lookup for resident Qwen4 (0..15)"));
+            s.push_str(&flag("--shared-cache-mib <MIB>", "Shared GPU weight cache"));
+            s.push_str(&flag("--expert-cache-mib <MIB>", "MoE expert cache"));
+            s.push_str(&flag("--quant <FMT>", "Target weight format"));
+            s.push_str(&flag("--act-quant <MODE>", "Activation quantization mode"));
+        }
+        "tune" => s.push_str("  inferrax tune [DIR] [--quick] [--run chat]\n  See inferrax tune --help for details.\n"),
         "serve" => {
             s.push_str(&format!(
                 "  {} {} {}\n\n",
