@@ -597,6 +597,7 @@ pub(crate) struct Qwen35 {
     pub(crate) head: String,
     layers: Vec<Layer>,
     gpu: Option<GpuQwen35>,
+    batch_dense: bool,
     offset: f32,
     eps: f32,
     width: usize,
@@ -645,12 +646,14 @@ impl Qwen35 {
         let eps_val = eps(cfg)?;
         let hidden = dim(cfg, "hidden_size")?;
         let gpu = GpuQwen35::try_new(c, model, &head, &layers, offset, eps_val, hidden)?;
+        let batch_dense = gpu.is_none() && std::env::var("INFERRAX_M3").as_deref() == Ok("1")
+            && layers.iter().all(|l| !l.mlp.is_routed());
         if trace_enabled() {
-            eprintln!("[q35] resident={} shared={}/{} bytes",
+            eprintln!("[q35] resident={} shared={}/{} bytes batch_dense={batch_dense}",
                 gpu.is_some(), c.shared_cache_bytes(), c.shared_budget());
         }
         Ok(Self {
-            model, head, layers, gpu, offset, eps: eps_val, width: hidden, rope_delta: 0,
+            model, head, layers, gpu, batch_dense, offset, eps: eps_val, width: hidden, rope_delta: 0,
         })
     }
 
@@ -730,6 +733,14 @@ impl Qwen35 {
             return Ok(res);
         }
         let mut hidden = Vec::new();
+        if self.batch_dense && mm.is_none() && tokens.len() > 1 {
+            for (i, span) in tokens.chunks(8).enumerate() {
+                let pos = start_pos + i * 8;
+                hidden = self.dense_span(c, span, pos)
+                    .map_err(|e| format!("span starting at {pos}: {e}"))?;
+            }
+            return Ok((hidden, None));
+        }
         for (i, &tok) in tokens.iter().enumerate() {
             let pos = start_pos + i;
             let x_override = mm.and_then(|m| m.embed_at(pos));
@@ -743,6 +754,37 @@ impl Qwen35 {
             }
         }
         Ok((hidden, None))
+    }
+
+    // Each layer consumes up to eight rows. Never retry after a recurrent
+    // update. The caller invalidates the decoder on errors as in scalar mode.
+    fn dense_span(&mut self, c: &Checkpoint, tokens: &[u32], pos: usize) -> Result<Vec<f32>, String> {
+        let embedding = format!("{}.embed_tokens", self.model);
+        let mut rows = tokens.iter().map(|&id| {
+            let x = c.row(&embedding, id as usize)?;
+            width("embedding", &x, self.width)?;
+            Ok(x)
+        }).collect::<Result<Vec<_>, String>>()?;
+        for layer in &mut self.layers {
+            for (name, attention) in [("input_layernorm", true), ("post_attention_layernorm", false)] {
+                let key = format!("{}.{name}", layer.base);
+                let normalized = rows.iter().map(|x| norm(c, &key, x, self.eps, self.offset))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let inputs: Vec<_> = normalized.iter().map(Vec::as_slice).collect();
+                let updates = if attention {
+                    layer.attend_dense_span(c, &inputs, pos, self.offset)?
+                } else {
+                    layer.mlp.forward_batch(c, &inputs)?
+                };
+                if updates.len() != rows.len() { return Err(format!("{key}: invalid row count")); }
+                for (row, update) in rows.iter_mut().zip(updates) {
+                    width(&key, &update, self.width)?;
+                    for (x, y) in row.iter_mut().zip(update) { *x += y; }
+                }
+            }
+        }
+        let last = rows.last().ok_or("empty dense span")?;
+        norm(c, &format!("{}.norm", self.model), last, self.eps, self.offset)
     }
 
     fn forward_with_embed(&mut self, c: &Checkpoint, token: u32, pos: usize, x_override: Option<&[f32]>) -> Result<Vec<f32>, String> {

@@ -163,6 +163,17 @@ impl Layer {
         }
     }
 
+    // Only the dense Qwen3.5 text fallback opts in. Keep attention state
+    // sequential, batching the two stateless projection stages separately.
+    pub(crate) fn attend_dense_span(
+        &mut self, c: &Checkpoint, xs: &[&[f32]], pos: usize, offset: f32,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if let Attention::Linear { config, state } = &mut self.attention {
+            return gated_delta_span(c, config, &format!("{}.linear_attn", self.base), xs, state);
+        }
+        self.attend_span(c, xs, pos, offset)
+    }
+
     pub(crate) fn attend_span(&mut self, c: &Checkpoint, xs: &[&[f32]], pos: usize, offset: f32)
         -> Result<Vec<Vec<f32>>, String>
     {
@@ -388,17 +399,50 @@ fn delta_step(memory: &mut [f32], q: &[f32], k: &[f32], v: &mut [f32], decay: f3
 fn gated_delta(
     c: &Checkpoint, config: &DeltaConfig, base: &str, x: &[f32], state: &mut DeltaState,
 ) -> Result<Vec<f32>, String> {
-    let DeltaConfig { dims: d, kernel, eps, sigmoid_gate, memory_size: size } = *config;
-    let gate: fn(f32) -> f32 = if sigmoid_gate { sigmoid } else { silu };
-    let DeltaDims { nk, nv, dk, dv } = d;
     let proj = |p| format!("{base}.in_proj_{p}");
-    let Projections { mut qkv, z, b, a } = if c.has(&format!("{base}.in_proj_qkvz.weight")) {
+    let projections = if c.has(&format!("{base}.in_proj_qkvz.weight")) {
         let [qkvz, ba] = c.linears(["qkvz", "ba"].map(proj), x)?;
-        d.split_next(&qkvz, &ba)?
+        config.dims.split_next(&qkvz, &ba)?
     } else {
         let [qkv, z, b, a] = c.linears(["qkv", "z", "b", "a"].map(proj), x)?;
         Projections { qkv, z, b, a }
     };
+    delta_update(c, config, base, projections, state, |v| c.linear(&format!("{base}.out_proj"), v))
+}
+
+fn gated_delta_span(
+    c: &Checkpoint, config: &DeltaConfig, base: &str, xs: &[&[f32]], state: &mut DeltaState,
+) -> Result<Vec<Vec<f32>>, String> {
+    let proj = |p| format!("{base}.in_proj_{p}");
+    let mut values = Vec::with_capacity(xs.len());
+    let mut step = |projections| -> Result<(), String> {
+        values.push(delta_update(c, config, base, projections, state, |v| Ok(v.to_vec()))?);
+        Ok(())
+    };
+    if c.has(&format!("{base}.in_proj_qkvz.weight")) {
+        let [qkvz, ba] = mlp::project_columns(c, &["qkvz", "ba"].map(proj), xs)?;
+        for (q, b) in qkvz.iter().zip(&ba) {
+            step(config.dims.split_next(q, b)?)?;
+        }
+    } else {
+        let [qkv, z, b, a] = mlp::project_columns(c, &["qkv", "z", "b", "a"].map(proj), xs)?;
+        for (((qkv, z), b), a) in qkv.into_iter().zip(z).zip(b).zip(a) {
+            step(Projections { qkv, z, b, a })?;
+        }
+    }
+    let inputs: Vec<_> = values.iter().map(Vec::as_slice).collect();
+    let [out] = mlp::project_columns(c, &[format!("{base}.out_proj")], &inputs)?;
+    Ok(out)
+}
+
+fn delta_update(
+    c: &Checkpoint, config: &DeltaConfig, base: &str, projections: Projections,
+    state: &mut DeltaState, output: impl FnOnce(&[f32]) -> Result<Vec<f32>, String>,
+) -> Result<Vec<f32>, String> {
+    let DeltaConfig { dims: d, kernel, eps, sigmoid_gate, memory_size: size } = *config;
+    let gate: fn(f32) -> f32 = if sigmoid_gate { sigmoid } else { silu };
+    let DeltaDims { nk, nv, dk, dv } = d;
+    let Projections { mut qkv, z, b, a } = projections;
     let conv_name = format!("{base}.conv1d.weight");
     let shape = c.shape(&conv_name)?;
     if shape != [qkv.len(), kernel, 1] && shape != [qkv.len(), 1, kernel] {
@@ -439,7 +483,7 @@ fn gated_delta(
         rms(head, &norm, eps, 0.);
         for (val, g) in head.iter_mut().zip(&z[i * dv..]) { *val *= gate(*g); }
     }
-    c.linear(&format!("{base}.out_proj"), v)
+    output(v)
 }
 
 // Text-only mRoPE uses the same position for all three axes.
@@ -1073,6 +1117,18 @@ mod tests {
         let config = DeltaConfig::new(&cfg, &base).unwrap();
         let out = gated_delta(&c, &config, &base, &[1., -1.], &mut state).unwrap();
         assert!((out[0] - 0.5).abs() < 1e-4 && (out[1] + 0.5).abs() < 1e-4);
+        let xs: [&[f32]; 3] = [&[1., -1.], &[-0.1, 0.4], &[0.5, 1.]];
+        let mut serial = DeltaState::default();
+        let mut batched = DeltaState::default();
+        let ys = gated_delta_span(&c, &config, &base, &xs, &mut batched).unwrap();
+        assert_eq!(ys.len(), xs.len());
+        for (x, y) in xs.into_iter().zip(ys) {
+            let expected = gated_delta(&c, &config, &base, x, &mut serial).unwrap();
+            assert_eq!(expected.len(), y.len());
+            assert!(expected.iter().zip(y).all(|(a, b)| (a - b).abs() < 1e-5));
+        }
+        assert_eq!(serial.history, batched.history);
+        assert!(serial.memory.iter().zip(&batched.memory).all(|(a, b)| (a - b).abs() < 1e-5));
         drop(c);
         fs::remove_dir_all(&dir).unwrap();
     }

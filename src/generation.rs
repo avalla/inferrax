@@ -262,11 +262,16 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     };
     let mut decoder = model.decoder()?;
     let ready = Instant::now();
-    let logits = decoder.prefill(&tokens)?;
+    // Keep the packed vocabulary projection and argmax on the GPU where
+    // supported. Retain the full-logit reference path for A/B comparisons.
+    let mut token = if m3_enabled() {
+        decoder.greedy(&tokens)?
+    } else {
+        greedy_token(&decoder.prefill(&tokens)?)?
+    };
     let prefilled = Instant::now();
     let prefill_waits = model.metal_waits();
     let (ordered_before, quads_before) = model.q2_grids();
-    let mut token = greedy_token(&logits)?;
     let after_prefill = model.expert_stats();
     let first = Instant::now();
     let mut generated = vec![token];

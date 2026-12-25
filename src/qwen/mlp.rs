@@ -88,7 +88,7 @@ fn swiglu(c: &Checkpoint, groups: &[SwiGlu<'_>]) -> Result<Vec<Vec<f32>>, String
 }
 
 /// Keep identical matrices adjacent so project_many can coalesce their rows.
-fn project_columns<const N: usize>(
+pub(super) fn project_columns<const N: usize>(
     c: &Checkpoint, names: &[String; N], inputs: &[&[f32]],
 ) -> Result<[Vec<Vec<f32>>; N], String> {
     let jobs: Vec<_> = names.iter().flat_map(|name| {
