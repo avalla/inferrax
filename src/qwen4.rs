@@ -99,6 +99,10 @@ impl PleRows {
         Some(Self { counts: [0; 3], tags: vec![None; slots], data: vec![0.; slots * width], width })
     }
 
+    fn contains(&self, row: usize) -> bool {
+        self.tags[row % self.tags.len()] == Some(row)
+    }
+
     fn append(&mut self, row: usize, dst: &mut Vec<f32>) -> bool {
         let slot = row % self.tags.len();
         if self.tags[slot] != Some(row) {
@@ -1411,6 +1415,10 @@ impl Ple {
     // n-gram state, including speculative branches and rollback.
     fn append_rows(m: &PleMeta, c: &Checkpoint, rows: Vec<usize>, embeds: &mut Vec<f32>) -> Result<(), String> {
         let mut cache = m.rows.as_ref().map(|r| r.borrow_mut());
+        c.warm_rows(rows.iter().filter(|&&row| !cache.as_ref().is_some_and(|r| r.contains(row))).filter_map(|&row| {
+            let (s_idx, local) = m.locate(row);
+            m.shard_ids[s_idx].map(|id| (id, m.shard_names[s_idx].as_str(), local))
+        }));
         for row in rows {
             if cache.as_mut().is_some_and(|r| r.append(row, embeds)) {
                 continue;
@@ -1433,9 +1441,9 @@ impl Ple {
         let m = &self.meta;
         let mut ng = self.ngrams.clone();
         let mut embeds = Vec::with_capacity(tokens.len() * m.embed_dim);
-        for &token in tokens {
-            Self::append_rows(m, c, ng.rows(token), &mut embeds)?;
-        }
+        // One batch for the whole span, so a prefill also overlaps its reads.
+        let rows = tokens.iter().flat_map(|&token| ng.rows(token)).collect();
+        Self::append_rows(m, c, rows, &mut embeds)?;
         Ok((embeds, ng))
     }
 

@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod qwen4_mlx;
+mod row_reader;
 
 static NEXT_SHARED_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -62,6 +63,7 @@ pub struct Checkpoint {
     mmap_metal: RefCell<HashMap<(usize, usize, usize), Packed>>,
     shards: Vec<Mmap>,
     sources: Vec<File>,
+    row_reader: OnceCell<Option<row_reader::RowReader>>,
     experts: Option<RefCell<ExpertCache>>,
     shared_budget: usize,
     shared_used: Cell<usize>,
@@ -246,7 +248,7 @@ impl Checkpoint {
         Ok(Self { dir: dir.to_path_buf(), config, eos, entries, entry_index, entry_names, aux_buffers: RefCell::new(HashMap::new()),
             qwen4_template: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
-            shards, sources, experts: None, prism, gpu: OnceCell::new(),
+            shards, sources, row_reader: OnceCell::new(), experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
             shared_id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed), shared_generation: 0,
             kv_fp16: false, target_quant: None, quant_lm_head: false, act_quant: ActQuantMode::Auto })
@@ -955,6 +957,32 @@ impl Checkpoint {
     pub(crate) fn row_by_id(&self, id: usize, base: &str, row: usize) -> Result<Vec<f32>, String> {
         let m = self.matrix_entry(&self.entries[id], base, None)?;
         self.row_matrix(m, base, row)
+    }
+
+    /// Page in scattered rows in parallel before `row_into*` reads them through
+    /// the mapping. Advisory: skips anything it cannot resolve.
+    pub(crate) fn warm_rows<'a>(&self, rows: impl Iterator<Item = (usize, &'a str, usize)>) {
+        let mut ranges = Vec::new();
+        for (id, base, row) in rows {
+            let entry = &self.entries[id];
+            // Validates the shape and fills the affine layout on first use.
+            if self.matrix_entry(entry, base, None).is_err() || row >= entry.shape[0] { continue; }
+            let mut add = |shard: usize, range: &Range<usize>| {
+                let stride = range.len() / entry.shape[0];
+                let start = range.start + row * stride;
+                ranges.push((shard, start..start + stride));
+            };
+            add(entry.shard, &entry.range);
+            if let Some(q) = entry.affine.get() {
+                add(q.scales.0, &q.scales.1);
+                add(q.biases.0, &q.biases.1);
+            }
+        }
+        if ranges.len() < 4 { return; }
+        let reader = self.row_reader.get_or_init(|| {
+            self.sources.iter().map(File::try_clone).collect::<Result<_, _>>().ok().map(row_reader::RowReader::new)
+        });
+        if let Some(reader) = reader { reader.load(ranges.into_iter()); }
     }
 
     pub(crate) fn row_into(&self, base: &str, row: usize, dst: &mut Vec<f32>) -> Result<usize, String> {
